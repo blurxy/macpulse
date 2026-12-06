@@ -25,6 +25,7 @@ macmon does the hard, chip-specific sensor work (IOReport, SMC, IOHID). MacPulse
 | SwiftBar plugin over macmon JSON | Rejected | A plugin is a script re-run on a timer: it cannot hold the rolling history the heat log needs without extra state files, and it spawns processes every tick. Two apps (SwiftBar plus plugin) where one is asked for. |
 | asitop (tlkh/asitop) | Rejected | Needs `sudo powermetrics`. Last push April 2024; 67 open issues. |
 | mactop (context-labs/mactop) | Not needed | MIT, terminal UI. Offers nothing macmon lacks for this use. |
+| ModelHub | Different scope | Discovers, downloads and manages cached models from the menu bar. [ModelHub project](https://github.com/conscious-engines/modelhub) |
 | **Native app + macmon** | **Chosen** | Least new code: macmon already gives every system-wide reading sudo-free, including fans and memory pressure. MacPulse adds only model naming, per-process sampling at a heat event, and the log. |
 
 ## Evidence (checked on this Mac, 2026-12-06)
@@ -47,6 +48,10 @@ macmon does the hard, chip-specific sensor work (IOReport, SMC, IOHID). MacPulse
   argv carries the model. Speech-to-text (mlx-whisper) often runs inside a larger Python process with
   no model in argv, so MacPulse also checks open and mapped files under the Hugging Face cache
   (`models--<org>--<name>`) and, for Ollama, maps blob paths back through its manifests.
+
+## Per-process source
+
+On this Mac, `macmon serve --processes ""` used 0.54% of a core at a 2-second interval and 0.28% at a 4-second interval. Its process export gives percentage and power from completed sampling windows. MacPulse keeps libproc and per-client IORegistry deltas so it can calculate GPU share even in windows without a usable GPU watt reading and take a heat-triggered snapshot over a different interval from the system poll. [macmon process export](https://github.com/vladkens/macmon/pull/149) · [GPU power share](https://github.com/vladkens/macmon/pull/150)
 
 ## Correction to the brief's premise
 
