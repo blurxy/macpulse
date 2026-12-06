@@ -58,8 +58,6 @@ enum MenuDisplay {
             let details = NSMenu()
             details.autoenablesItems = false
             details.minimumWidth = 250
-            line("Peak   \(values(event.peak))", in: details)
-            line("Duration   \(state)", in: details)
             if let leaders = event.leaders {
                 group("CPU", leaders.cpu, "%", in: details)
                 group("GPU share", leaders.gpu, "%", in: details)
