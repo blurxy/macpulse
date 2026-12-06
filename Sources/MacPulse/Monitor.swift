@@ -31,6 +31,8 @@ final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var configStatus: String?
     private var logStatus: String?
     private var lockFD: Int32 = -1
+    /// Set when a signal, not the Quit item, ends the app. A non-zero exit tells launchd to restart it.
+    private var signalExit: Int32?
     private lazy var macmon = Macmon(interval: config.sampleIntervalMS, onReading: { [weak self] in
         self?.accept($0)
     }, onStatus: { [weak self] in
@@ -95,6 +97,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
         macmon.stop()
         if lockFD >= 0 { close(lockFD) }
+        if let signalExit { exit(signalExit) }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -270,6 +273,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else if code == SIGUSR2 {
                     self?.showProofMenu()
                 } else {
+                    self?.signalExit = 128 + code
                     NSApp.terminate(nil)
                 }
             }

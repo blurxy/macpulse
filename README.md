@@ -9,14 +9,25 @@ Use macOS 14.4 or newer, the Swift 5.10 toolchain or newer, and [macmon](https:/
 ```sh
 swift test
 scripts/bundle.sh
-open build/MacPulse.app
+scripts/agent.sh install   # once: run under launchd, start at login
 ```
 
-The bundle is ad hoc signed and uses the menu bar without a Dock icon. Click its title for **Local models**, **System** and **Heat log**. Expand an event for the top three processes in each category. **Open log** opens the JSON Lines file. To start at login, move the bundle to a stable location, then add it in System Settings → General → Login Items & Extensions → Open at Login.
+### Keeping it running
+
+MacPulse runs as a LaunchAgent (`~/Library/LaunchAgents/app.macpulse.monitor.plist`, `KeepAlive` on unsuccessful exit):
+
+- A crash, `SIGKILL` or `SIGTERM` brings it back within about 10 seconds.
+- **Quit** from its menu exits cleanly and it stays quit until the next login.
+- Opening the app (Finder, `open build/MacPulse.app`, Spotlight) hands off to launchd, so the running copy is always the supervised one.
+- `scripts/agent.sh start` starts it after a Quit, `restart` restarts it after a rebuild or a config edit, `uninstall` removes the agent.
+
+Never start `Contents/MacOS/MacPulse` from a shell: that copy is unsupervised and dies with the shell's session. Use `open`, `scripts/agent.sh` or `launchctl kickstart`.
+
+The bundle is ad hoc signed and uses the menu bar without a Dock icon. Click its title for **Local models**, **System** and **Heat log**. Expand an event for the top three processes in each category. **Open log** opens the JSON Lines file.
 
 ## Configuration
 
-**Reveal config** selects `~/Library/Application Support/MacPulse/config.json` in Finder. MacPulse creates it on first run. Edit it and relaunch the app. Omitted keys use these defaults.
+**Reveal config** selects `~/Library/Application Support/MacPulse/config.json` in Finder. MacPulse creates it on first run. Edit it, then run `scripts/agent.sh restart`. Omitted keys use these defaults.
 
 | Key | Default | Meaning |
 | --- | ---: | --- |
