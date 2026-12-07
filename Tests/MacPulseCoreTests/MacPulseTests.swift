@@ -63,6 +63,7 @@ final class MacPulseTests: XCTestCase {
     func testTemperatureHysteresisAndCooldownMergeBriefRecrossing() throws {
         var config = Configuration()
         config.cooldownSeconds = 10
+        config.temperatureC = 90
         var tracker = HeatTracker(config: config)
         let start = Date(timeIntervalSince1970: 1000)
         func sample(_ cpu: Double?, at offset: Double) -> HeatTracker.Change? {
@@ -94,7 +95,7 @@ final class MacPulseTests: XCTestCase {
         let history = [SystemSample(time: time, reading: nil, thermal: .fair)]
         for values in [
             HeatValues(cpuC: nil, gpuC: 90, powerW: nil, thermal: .nominal),
-            HeatValues(cpuC: nil, gpuC: nil, powerW: 30, thermal: .fair),
+            HeatValues(cpuC: nil, gpuC: nil, powerW: 40, thermal: .fair),
             HeatValues(cpuC: nil, gpuC: nil, powerW: nil, thermal: .serious)
         ] {
             var tracker = HeatTracker(config: Configuration())
@@ -141,7 +142,7 @@ final class MacPulseTests: XCTestCase {
         try Data(#"{"powerW": 14}"#.utf8).write(to: url)
         let config = try Configuration.load(from: url)
         XCTAssertEqual(config.powerW, 14)
-        XCTAssertEqual(config.temperatureC, 90)
+        XCTAssertEqual(config.temperatureC, 85)
         XCTAssertEqual(config.sampleIntervalMS, 4000)
     }
 

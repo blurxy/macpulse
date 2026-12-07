@@ -109,6 +109,7 @@ private struct GPUCounters {
 struct ModelRow: Sendable {
     let model: String
     let process: String
+    let runtime: ModelRuntime
     let pid: pid_t
     let resident: UInt64
     let gpuShare: Double?
@@ -118,6 +119,7 @@ struct ModelRow: Sendable {
 actor ModelScanner {
     private struct CachedArguments {
         let model: String?
+        let runtime: ModelRuntime
         let relevant: Bool
         let blob: String?
         let ollamaRunner: Bool
@@ -130,7 +132,6 @@ actor ModelScanner {
     private var arguments: [ProcessIdentity: CachedArguments] = [:]
     private var inspected: [ProcessIdentity: (models: [String], libraries: Bool)] = [:]
     private var lastFiles: TimeInterval?
-    private var lastGPU: GPUCounters?
     private var blobs: [String: String] = [:]
     private let ollamaRoot: URL
     private let homePath: String
@@ -143,14 +144,11 @@ actor ModelScanner {
     }
 
     // The controller keeps one background scan in flight, including the bounded loopback requests.
-    func scan(files: Bool, every interval: TimeInterval) async -> [ModelRow] {
+    func scan(files: Bool, every interval: TimeInterval, gpuShares: [pid_t: Double]?,
+              configuration: Configuration) async -> [ModelRow] {
         let now = ProcessInfo.processInfo.systemUptime
         let refreshFiles = files || (lastFiles.map { now - $0 >= interval } ?? true)
-        let gpu = GPUCounters.capture()
-        let shares = gpu?.shares(since: lastGPU)
-        lastGPU = gpu
-
-        let pids = Set(allPIDs(ownOnly: true)).union(gpu?.clients.keys.map(\.pid) ?? [])
+        let pids = Set(allPIDs(ownOnly: true)).union(gpuShares.map { Array($0.keys) } ?? [])
         let processes = pids.compactMap(ProcessDetails.init)
         let active = Set(processes.map(\.identity))
         let commands = processes.map { process in
@@ -161,9 +159,9 @@ actor ModelScanner {
 
         if refreshFiles {
             lastFiles = now
-            let hasOllama = processes.contains { $0.name.localizedCaseInsensitiveContains("ollama") }
+            let hasOllama = configuration.watchOllama && processes.contains { $0.name.localizedCaseInsensitiveContains("ollama") }
             loadedOllama = hasOllama ? await endpoints.ollamaModels() : []
-            blobs = ModelNames.ollamaModels(in: ollamaRoot, preferred: loadedOllama)
+            blobs = hasOllama ? ModelNames.ollamaModels(in: ollamaRoot, preferred: loadedOllama) : [:]
         }
         let runnerCount = commands.filter { $0.1.ollamaRunner }.count
         let singleOllama = loadedOllama.count == 1 && runnerCount == 1 ? loadedOllama.first : nil
@@ -172,7 +170,8 @@ actor ModelScanner {
         for (process, argv) in commands {
             let identity = process.identity
             let pid = identity.pid
-            let gpuShare = shares.map { $0[pid, default: 0] }
+            guard configuration.watches(argv.runtime) else { continue }
+            let gpuShare = gpuShares.map { $0[pid, default: 0] }
             let manifest = argv.blob.flatMap { ModelNames.ollamaModel(from: $0, blobs: blobs) }
             let argumentModel = (argv.ollamaRunner ? singleOllama : nil) ?? argv.model ?? manifest
 
@@ -196,7 +195,10 @@ actor ModelScanner {
             guard let label = model ?? (unknown ? "MLX process, model unknown" : nil) else { continue }
             let display = label.replacingOccurrences(of: homePath + "/", with: "~/")
                 .components(separatedBy: .newlines).joined(separator: " ")
-            rows.append(ModelRow(model: display, process: process.name, pid: pid, resident: process.resident,
+            let runtime = argv.runtime == .other
+                ? ModelRuntime.detect(process: process.name, arguments: [], model: label) : argv.runtime
+            guard configuration.watches(runtime) else { continue }
+            rows.append(ModelRow(model: display, process: process.name, runtime: runtime, pid: pid, resident: process.resident,
                                  gpuShare: gpuShare, start: identity.start))
         }
         arguments = arguments.filter { active.contains($0.key) }
@@ -215,6 +217,7 @@ actor ModelScanner {
         let relevant = runtime.contains { process.name.localizedCaseInsensitiveContains($0) }
         let blob = arguments.first { $0.contains("/blobs/sha256-") }
         return CachedArguments(model: ModelNames.fromArguments(arguments, process: process.name),
+                               runtime: ModelRuntime.detect(process: process.name, arguments: arguments),
                                relevant: relevant, blob: blob,
                                ollamaRunner: process.name.localizedCaseInsensitiveContains("ollama") &&
                                    (arguments.contains("runner") || blob != nil),
@@ -265,6 +268,10 @@ struct ActivitySnapshot {
             results[pid] = Counter(process: process, usage: available ? usage : nil)
         }
         counters = results
+    }
+
+    func gpuShares(since start: Self) -> [pid_t: Double]? {
+        gpu?.shares(since: start.gpu)
     }
 
     func leaders(since start: Self) -> ProcessLeaders {

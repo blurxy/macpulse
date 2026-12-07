@@ -4,7 +4,7 @@ import MacPulseCore
 
 @MainActor
 final class Macmon {
-    private let interval: Int
+    private var interval: Int
     private let onReading: (MacmonReading) -> Void
     private let onStatus: (String?) -> Void
     private var child: Process?
@@ -13,6 +13,7 @@ final class Macmon {
     private var retry: DispatchWorkItem?
     private var backoff: TimeInterval = 1
     private var stopping = false
+    private var intervalChanged = false
 
     init(interval: Int, onReading: @escaping (MacmonReading) -> Void, onStatus: @escaping (String?) -> Void) {
         self.interval = interval
@@ -56,6 +57,11 @@ final class Macmon {
                 self.closePipe()
                 self.child = nil
                 guard !self.stopping else { return }
+                if self.intervalChanged {
+                    self.intervalChanged = false
+                    self.start()
+                    return
+                }
                 if ProcessInfo.processInfo.systemUptime - started >= 20 { self.backoff = 1 }
                 self.onStatus("macmon exited (\(process.terminationStatus)). Retrying…")
                 self.scheduleRestart()
@@ -71,6 +77,19 @@ final class Macmon {
             closePipe()
             onStatus("Could not start macmon. Retrying…")
             scheduleRestart()
+        }
+    }
+
+    func setInterval(_ value: Int) {
+        guard interval != value else { return }
+        interval = value
+        retry?.cancel()
+        backoff = 1
+        if let child {
+            intervalChanged = true
+            if child.isRunning { child.terminate() }
+        } else {
+            start()
         }
     }
 

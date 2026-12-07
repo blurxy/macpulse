@@ -1,6 +1,6 @@
 import Foundation
 
-public struct HeatValues: Codable {
+public struct HeatValues: Codable, Sendable {
     public let cpuC: Double?
     public let gpuC: Double?
     public let powerW: Double?
@@ -25,7 +25,7 @@ public struct HeatValues: Codable {
     }
 }
 
-public struct ProcessActivity: Codable {
+public struct ProcessActivity: Codable, Sendable {
     public let pid: Int32
     public let name: String
     public let value: Double
@@ -37,7 +37,7 @@ public struct ProcessActivity: Codable {
     }
 }
 
-public struct ProcessLeaders: Codable {
+public struct ProcessLeaders: Codable, Sendable {
     public let windowSeconds: Double
     public let cpu: [ProcessActivity]
     public let gpu: [ProcessActivity]
@@ -54,7 +54,7 @@ public struct ProcessLeaders: Codable {
     }
 }
 
-public struct HeatEvent: Codable {
+public struct HeatEvent: Codable, Sendable {
     public let id: UUID
     public let start: Date
     public var end: Date
@@ -70,8 +70,16 @@ public struct HeatTracker {
         case started(HeatEvent), updated(HeatEvent)
     }
 
-    private let config: Configuration
+    private var config: Configuration
     private var current: HeatEvent?
+    private struct Candidate {
+        let start: Date
+        let crossing: HeatValues
+        var peak: HeatValues
+        var last: Date
+    }
+
+    private var candidate: Candidate?
     private var coolSince: Date?
     private var heldSensors: Set<Sensor> = []
 
@@ -106,9 +114,24 @@ public struct HeatTracker {
 
     public init(config: Configuration) { self.config = config }
 
-    public mutating func observe(_ values: HeatValues, at time: Date, history: [SystemSample] = []) -> Change? {
+    public var activeID: UUID? { current?.id }
+
+    public mutating func apply(_ next: Configuration) {
+        if config.temperatureC != next.temperatureC || config.powerW != next.powerW ||
+            config.thermalThreshold != next.thermalThreshold || config.watchThermal != next.watchThermal ||
+            config.minimumHeatSeconds != next.minimumHeatSeconds {
+            candidate = nil
+            heldSensors.removeAll()
+            coolSince = nil
+        }
+        config = next
+    }
+
+    public mutating func observe(_ values: HeatValues, at time: Date, history: [SystemSample] = [],
+                                 maximumGap: TimeInterval? = nil) -> Change? {
         let crossed = Set(Sensor.allCases.filter { sensor in
-            sensor.value(in: values).map { $0 >= sensor.threshold(config) } ?? false
+            guard sensor != .thermal || config.watchThermal else { return false }
+            return sensor.value(in: values).map { $0 >= sensor.threshold(config) } ?? false
         })
         heldSensors.formUnion(crossed)
         heldSensors = heldSensors.filter { sensor in
@@ -116,13 +139,31 @@ public struct HeatTracker {
         }
 
         guard var event = current else {
-            guard !crossed.isEmpty else { return nil }
+            guard !crossed.isEmpty else {
+                candidate = nil
+                heldSensors.removeAll()
+                return nil
+            }
             let crossing = HeatValues(cpuC: crossed.contains(.cpu) ? values.cpuC : nil,
                                       gpuC: crossed.contains(.gpu) ? values.gpuC : nil,
                                       powerW: crossed.contains(.power) ? values.powerW : nil,
                                       thermal: crossed.contains(.thermal) ? values.thermal : .nominal)
-            let started = HeatEvent(id: UUID(), start: time, end: time, ended: false, crossings: crossing,
-                                    peak: values, history: history, leaders: nil)
+            if let previous = candidate,
+               time < previous.last || time.timeIntervalSince(previous.last) > (maximumGap ?? .infinity) {
+                candidate = nil
+                heldSensors = crossed
+            }
+            var pending = candidate ?? Candidate(start: time, crossing: crossing, peak: values, last: time)
+            pending.last = time
+            pending.peak = pending.peak.peaks(with: values)
+            if !crossed.contains(.thermal), time.timeIntervalSince(pending.start) < config.minimumHeatSeconds {
+                candidate = pending
+                return nil
+            }
+            candidate = nil
+            let started = HeatEvent(id: UUID(), start: pending.start, end: time, ended: false,
+                                    crossings: pending.crossing.peaks(with: crossing),
+                                    peak: pending.peak, history: history, leaders: nil)
             current = started
             return .started(started)
         }

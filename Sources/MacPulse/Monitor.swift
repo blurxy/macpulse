@@ -1,98 +1,133 @@
 import AppKit
 import Darwin
 import MacPulseCore
+import ServiceManagement
+import SwiftUI
+import UserNotifications
 
 @MainActor
-final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
+    static let agentLabel = "app.macpulse.monitor"
+    static var agentFile: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(agentLabel).plist")
+    }
+
+    private let directory: URL
     private let configURL: URL
+    private let isolated: Bool
+    private let legacyAgent: Bool
     private let dumpURL: URL?
-    private let config: Configuration
+    private let dashboard: Dashboard
     private let log: HeatLog
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let menu = NSMenu()
-    private let snapshotQueue = DispatchQueue(label: "MacPulse.heat", qos: .userInitiated)
+    private let pill = StatusPill()
+    private let popover = NSPopover()
+    private var windows: [Surface: NSWindow] = [:]
+    private let snapshotQueue = DispatchQueue(label: "MacPulse.activity", qos: .utility)
     private let scanner = ModelScanner()
+    private var configuration: Configuration
     private var tracker: HeatTracker
     private var history: [SystemSample] = []
     private var events: [HeatEvent] = []
     private var helpers: [DispatchSourceSignal] = []
-    private var slowTimer: Timer?
-    private var fastTimer: Timer?
+    private var discoveryTimer: Timer?
+    private var activityTimer: Timer?
     private var sensorTimer: Timer?
     private var thermalObserver: NSObjectProtocol?
     private var modelScanPending = false
-    private var modelScanQueued = false
-    private var dumpRequested = false
-    private var menuOpen = false
-    private var models: [ModelRow] = []
+    private var modelScanRequested = false
+    private var lastModels: [ModelRow] = []
+    private var latestLeaders: ProcessLeaders?
+    private var gpuShares: [pid_t: Double]?
+    private var activity: ActivitySnapshot?
+    private var activityPending = false
+    private var activityGeneration = 0
+    private var highFrequency = false
     private var lastSample: SystemSample?
     private var thermal = Thermal(ProcessInfo.processInfo.thermalState)
     private var macmonStatus: String? = "Starting macmon…"
     private var configStatus: String?
     private var logStatus: String?
     private var lockFD: Int32 = -1
-    /// Set when a signal, not the Quit item, ends the app. A non-zero exit tells launchd to restart it.
     private var signalExit: Int32?
-    private lazy var macmon = Macmon(interval: config.sampleIntervalMS, onReading: { [weak self] in
+    private var appearanceOverride: NSAppearance?
+
+    private lazy var macmon = Macmon(interval: configuration.sampleIntervalMS, onReading: { [weak self] in
         self?.accept($0)
     }, onStatus: { [weak self] in
         self?.macmonStatus = $0
     })
 
-    init(directory: URL, dumpURL: URL?) {
+    private enum Surface: String { case settings, history }
+    private var interval: Int { highFrequency ? 1000 : configuration.sampleIntervalMS }
+    private var proofControl: URL? { isolated ? directory.appendingPathComponent(".proof-command") : nil }
+
+    init(directory: URL, isolated: Bool, dumpURL: URL?) {
+        self.directory = directory
+        self.isolated = isolated
+        self.dumpURL = dumpURL
+        let legacy = !isolated && FileManager.default.fileExists(atPath: Self.agentFile.path)
+        legacyAgent = legacy
         let configURL = directory.appendingPathComponent("config.json")
         self.configURL = configURL
-        self.dumpURL = dumpURL
+        var loaded: Configuration
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
-            config = try Configuration.load(from: configURL)
+            loaded = try Configuration.load(from: configURL)
         } catch {
-            config = Configuration()
-            configStatus = "Could not read or create config. Using defaults."
+            loaded = Configuration()
+            configStatus = "Could not read config. Using defaults."
         }
-        tracker = HeatTracker(config: config)
-        log = HeatLog(url: directory.appendingPathComponent("heatlog.jsonl"), limit: config.logBytes)
+        if loaded.launchAtLogin == nil {
+            loaded.launchAtLogin = legacy || (!isolated && [.enabled, .requiresApproval].contains(SMAppService.mainApp.status))
+        }
+        configuration = loaded
+        tracker = HeatTracker(config: loaded)
+        dashboard = Dashboard(configuration: loaded)
+        log = HeatLog(url: directory.appendingPathComponent("heatlog.jsonl"), limit: loaded.logBytes)
         super.init()
         lockFD = open(directory.appendingPathComponent(".lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
+        guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
             NSApp.terminate(nil)
             return
         }
-        do {
-            events = try log.recent()
-        } catch {
-            logStatus = "Could not read the heat log."
+        do { events = try log.recent() }
+        catch { logStatus = "Could not read the heat log." }
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(togglePopover)
+            button.addSubview(pill)
+            pill.frame = button.bounds
+            pill.autoresizingMask = [.width, .height]
         }
-        menu.autoenablesItems = false
-        menu.delegate = self
-        item.menu = menu
-        item.button?.toolTip = "MacPulse"
+        popover.behavior = .transient
+        popover.animates = false
+        popover.delegate = self
+        UNUserNotificationCenter.current().delegate = self
+        updateLoginStatus()
         render()
         installSignals()
         macmon.start()
         scanModels(files: true)
-        slowTimer = timer(config.modelScanSeconds) { [weak self] in self?.scanModels() }
-        sensorTimer = timer(Double(config.sampleIntervalMS) / 1000) { [weak self] in
-            guard let self, self.freshReading == nil else { return }
-            self.receive(nil)
-        }
+        discoveryTimer = timer(configuration.modelScanSeconds) { [weak self] in self?.scanModels(files: true) }
+        resetSensorTimer()
         thermalObserver = NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.receive(self.freshReading)
+                self.receive(nil)
             }
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        slowTimer?.invalidate()
-        fastTimer?.invalidate()
+        discoveryTimer?.invalidate()
+        activityTimer?.invalidate()
         sensorTimer?.invalidate()
         if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
         macmon.stop()
@@ -100,67 +135,140 @@ final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let signalExit { exit(signalExit) }
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
-        menuOpen = true
-        render()
-        scanModels(files: true)
-        fastTimer = timer(config.snapshotSeconds) { [weak self] in self?.scanModels() }
+    @objc private func togglePopover() {
+        if popover.isShown { popover.performClose(nil) }
+        else { showPopover() }
     }
 
-    func menuDidClose(_ menu: NSMenu) {
-        menuOpen = false
-        fastTimer?.invalidate()
-        fastTimer = nil
+    private func showPopover() {
+        guard !popover.isShown, let button = item.button else { return }
+        popover.appearance = appearanceOverride
+        popover.contentViewController = NSHostingController(rootView: LivePanel(
+            dashboard: dashboard, openHistory: { [weak self] in self?.showHistory($0) },
+            openSettings: { [weak self] in self?.showSettings() },
+            quit: { NSApp.terminate(nil) }
+        ))
+        popover.contentSize = NSSize(width: 380, height: 491)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        updateCadence()
     }
 
-    @objc func quit() { NSApp.terminate(nil) }
-
-    @objc func revealConfig() {
-        NSWorkspace.shared.activateFileViewerSelecting([configURL])
+    func popoverDidClose(_ notification: Notification) {
+        popover.contentViewController = nil
+        updateCadence()
     }
 
-    @objc func openLog() {
-        if !FileManager.default.fileExists(atPath: log.url.path) {
-            try? Data().write(to: log.url, options: .withoutOverwriting)
+    private func showSettings(_ tab: SettingsTab? = nil) {
+        if let tab { dashboard.settingsTab = tab }
+        updateLoginStatus()
+        showWindow(.settings, title: "MacPulse Settings", size: NSSize(width: 485, height: 446)) {
+            SettingsView(dashboard: dashboard, change: { [weak self] in self?.apply($0) },
+                         login: { [weak self] in self?.setLogin($0) }, export: {}, openSummary: {})
         }
-        openLogFile(log.url)
     }
 
-    @objc func openArchive() { openLogFile(log.archive) }
+    private func showHistory(_ event: UUID? = nil) {
+        dashboard.replaySelection = event
+        showWindow(.history, title: "Heat log", size: NSSize(width: 540, height: 430)) {
+            HistoryView(dashboard: dashboard)
+        }
+    }
 
-    private func openLogFile(_ url: URL) {
-        // Ask Launch Services to open JSONL, then fall back to the built-in text editor.
-        if !NSWorkspace.shared.open(url) {
-            let editor = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
-            NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+    private func showWindow<Content: View>(_ surface: Surface, title: String, size: NSSize,
+                                           content: () -> Content) {
+        let window: NSWindow
+        if let existing = windows[surface] {
+            window = existing
+        } else {
+            window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+            window.title = title
+            window.contentViewController = NSHostingController(rootView: content())
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            window.center()
+            windows[surface] = window
+        }
+        window.appearance = appearanceOverride
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        popover.performClose(nil)
+        updateCadence()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              let surface = windows.first(where: { $0.value === window })?.key else { return }
+        windows.removeValue(forKey: surface)
+        window.contentViewController = nil
+        updateCadence()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) { updateCadence() }
+    func windowDidDeminiaturize(_ notification: Notification) { updateCadence() }
+    func applicationDidHide(_ notification: Notification) { updateCadence() }
+    func applicationDidUnhide(_ notification: Notification) { updateCadence() }
+
+    private func updateCadence() {
+        let visible = popover.isShown || windows.values.contains { $0.isVisible && !$0.isMiniaturized }
+        if highFrequency != visible {
+            highFrequency = visible
+            macmon.setInterval(interval)
+            resetSensorTimer()
+            activityGeneration += 1
+            activityTimer?.invalidate()
+            activityTimer = nil
+            activity = nil
+            if visible {
+                sampleActivity()
+                scanModels(files: true)
+                activityTimer = timer(2) { [weak self] in self?.sampleActivity() }
+            } else {
+                latestLeaders = nil
+                gpuShares = nil
+                dashboard.live = LiveReadings()
+                dashboard.history = HistoryPresentation()
+            }
+        }
+        render()
+    }
+
+    private func resetSensorTimer() {
+        sensorTimer?.invalidate()
+        sensorTimer = timer(Double(interval) / 1000) { [weak self] in
+            guard let self, self.freshReading == nil else { return }
+            self.receive(nil)
         }
     }
 
     private var freshReading: MacmonReading? {
         guard let lastSample,
-              Date().timeIntervalSince(lastSample.time) < Double(config.sampleIntervalMS) / 500 else { return nil }
+              Date().timeIntervalSince(lastSample.time) < Double(interval) / 500 + 1 else { return nil }
         return lastSample.reading
     }
 
     private func receive(_ reading: MacmonReading?) {
         thermal = Thermal(ProcessInfo.processInfo.thermalState)
         let sample = SystemSample(reading: reading, thermal: thermal)
-        history.append(sample)
-        let oldest = sample.time.addingTimeInterval(-300)
-        let discard = history.prefix { $0.time < oldest }.count
-        if discard > 0 { history.removeFirst(discard) }
+        if reading != nil || freshReading == nil {
+            history.append(sample)
+            let oldest = sample.time.addingTimeInterval(-300)
+            let discard = history.prefix { $0.time < oldest }.count
+            if discard > 0 { history.removeFirst(discard) }
+        }
 
-        if let change = tracker.observe(HeatValues(sample), at: sample.time, history: history) {
+        let values = HeatValues(reading == nil && freshReading != nil
+                                ? SystemSample(time: sample.time, reading: freshReading, thermal: thermal) : sample)
+        if let change = tracker.observe(values, at: sample.time, history: history,
+                                        maximumGap: Double(interval) / 1000 * 2 + 1) {
             switch change {
             case .started(let event):
                 save(event)
                 captureLeaders(for: event.id)
-            case .updated(let event):
-                if let previous = events.first(where: { $0.id == event.id }) {
-                    var updated = event
-                    updated.leaders = previous.leaders
-                    save(updated)
-                }
+            case .updated(var event):
+                event.leaders = events.first(where: { $0.id == event.id })?.leaders
+                save(event)
             }
         }
         render()
@@ -172,9 +280,8 @@ final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func save(_ event: HeatEvent) {
-        if let index = events.firstIndex(where: { $0.id == event.id }) {
-            events[index] = event
-        } else {
+        if let index = events.firstIndex(where: { $0.id == event.id }) { events[index] = event }
+        else {
             events.insert(event, at: 0)
             if events.count > 10 { events.removeLast() }
         }
@@ -187,7 +294,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func captureLeaders(for id: UUID) {
-        let window = config.snapshotSeconds
+        let window = configuration.snapshotSeconds
         snapshotQueue.async { [weak self] in
             let baseline = ActivitySnapshot()
             self?.snapshotQueue.asyncAfter(deadline: .now() + window) { [weak self] in
@@ -196,52 +303,188 @@ final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let self, var event = self.events.first(where: { $0.id == id }) else { return }
                     event.leaders = leaders
                     self.save(event)
+                    self.sendHeatAlert(event)
                     self.render()
                 }
             }
         }
     }
 
-    private func scanModels(files: Bool = false) {
-        if modelScanPending {
-            modelScanQueued = modelScanQueued || files
-            return
-        }
-        modelScanPending = true
-        let interval = config.modelScanSeconds
-        Task(priority: .utility) { [weak self] in
-            guard let self else { return }
-            self.models = await self.scanner.scan(files: files, every: interval)
-            self.modelScanPending = false
-            self.render()
-            if self.modelScanQueued {
-                self.modelScanQueued = false
-                self.scanModels(files: true)
-            } else if self.dumpRequested, let url = self.dumpURL {
-                self.dumpRequested = false
-                self.populateMenu()
-                do {
-                    try MenuDisplay.dump(self.menu).write(to: url, atomically: true, encoding: .utf8)
-                } catch {
-                    fputs("Could not write the menu dump.\n", stderr)
+    private func sampleActivity() {
+        guard highFrequency, !activityPending else { return }
+        activityPending = true
+        let generation = activityGeneration
+        let previous = activity
+        snapshotQueue.async { [weak self] in
+            let current = ActivitySnapshot()
+            let shares = previous.flatMap { current.gpuShares(since: $0) }
+            let leaders = previous.map { current.leaders(since: $0) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.activityPending = false
+                guard self.activityGeneration == generation, self.highFrequency else {
+                    if self.highFrequency { self.sampleActivity() }
+                    return
                 }
+                self.activity = current
+                self.latestLeaders = leaders
+                self.gpuShares = shares
+                self.scanModels()
+                self.render()
             }
         }
     }
 
-    private func populateMenu() {
-        let desired = NSMenu()
-        MenuDisplay.rows(into: desired, target: self, models: models, scanning: modelScanPending,
-                         reading: freshReading, thermal: thermal, events: events,
-                         status: [macmonStatus, configStatus, logStatus].compactMap { $0 },
-                         hasArchive: FileManager.default.fileExists(atPath: log.archive.path))
-        MenuDisplay.update(menu, using: desired)
+    private func scanModels(files: Bool = false) {
+        if modelScanPending {
+            modelScanRequested = modelScanRequested || files
+            return
+        }
+        modelScanPending = true
+        let config = configuration
+        let shares = highFrequency ? gpuShares : nil
+        Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            self.lastModels = await self.scanner.scan(files: files, every: config.modelScanSeconds,
+                                                       gpuShares: shares, configuration: config)
+            self.modelScanPending = false
+            self.render()
+            if self.modelScanRequested {
+                self.modelScanRequested = false
+                self.scanModels(files: true)
+            }
+        }
     }
 
     private func render() {
-        let title = MenuDisplay.title(freshReading, models: models.count, thermal: thermal)
-        if item.button?.attributedTitle != title { item.button?.attributedTitle = title }
-        if menuOpen || menu.items.isEmpty { populateMenu() }
+        let visibleModels = lastModels.visible(using: configuration)
+        let active = tracker.activeID.flatMap { id in events.first { $0.id == id } }
+        let reading = freshReading
+        let pillReadings = PillReadings(reading: reading, history: history, count: visibleModels.count,
+                                       config: configuration, hot: active != nil)
+        let width = pill.update(pillReadings, open: popover.isShown)
+        if item.length != width { item.length = width }
+        item.button?.setAccessibilityLabel(pillReadings.accessibilityText)
+        if highFrequency {
+            dashboard.live = LiveReadings(sample: SystemSample(time: lastSample?.time ?? .now, reading: reading,
+                                                              thermal: thermal),
+                                          history: history, models: lastModels, leaders: latestLeaders,
+                                          activeEvent: active, status: [macmonStatus, configStatus, logStatus].compactMap { $0 })
+            dashboard.history = HistoryPresentation(events: events)
+        }
+    }
+
+    private func apply(_ next: Configuration) {
+        guard next != configuration else { return }
+        do {
+            try next.save(to: configURL)
+            configStatus = nil
+        } catch {
+            configStatus = "Could not save settings."
+            render()
+            return
+        }
+        let previous = configuration
+        configuration = next
+        dashboard.configuration = next
+        tracker.apply(next)
+        if previous.sampleIntervalMS != next.sampleIntervalMS, !highFrequency {
+            macmon.setInterval(interval)
+            resetSensorTimer()
+        }
+        if previous.watchMLX != next.watchMLX || previous.watchWhisper != next.watchWhisper ||
+            previous.watchOllama != next.watchOllama {
+            scanModels(files: true)
+        }
+        if previous.alert != next.alert, next.alert == .notificationAndRed { requestNotifications() }
+        render()
+    }
+
+    private func setLogin(_ enabled: Bool) {
+        let previous = configuration.launchAtLogin ?? false
+        guard previous != enabled else { return }
+        if !isolated && !legacyAgent {
+            do {
+                if enabled { try SMAppService.mainApp.register() }
+                else { try SMAppService.mainApp.unregister() }
+            } catch {
+                dashboard.loginStatus = "macOS could not change the login item. Check System Settings → Login Items."
+                return
+            }
+        }
+        var next = configuration
+        next.launchAtLogin = enabled
+        apply(next)
+        if configuration.launchAtLogin != enabled, !isolated && !legacyAgent {
+            if previous { try? SMAppService.mainApp.register() }
+            else { try? SMAppService.mainApp.unregister() }
+        }
+        updateLoginStatus()
+    }
+
+    private func updateLoginStatus() {
+        if isolated {
+            dashboard.loginStatus = "Isolated run · system login items are untouched"
+        } else if legacyAgent {
+            dashboard.loginStatus = "Managed by the MacPulse LaunchAgent"
+        } else {
+            dashboard.loginStatus = SMAppService.mainApp.status == .requiresApproval
+                ? "Allow MacPulse in System Settings → Login Items" : nil
+        }
+    }
+
+    private func requestNotifications() {
+        guard !isolated else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func sendHeatAlert(_ event: HeatEvent) {
+        guard configuration.alert == .notificationAndRed else { return }
+        let headline = Attribution.cause(hot: true, hasReading: true, leaders: event.leaders,
+                                         names: lastModels.visible(using: configuration).names(using: configuration),
+                                         gpuBusy: (freshReading?.gpuLoad ?? 0) >= 0.20, past: true)
+        let unit = configuration.temperatureUnit
+        let maximum = [event.peak.cpuC, event.peak.gpuC].compactMap { $0 }.max()
+        let message = "\(headline) \(unit.display(maximum)) · \(number(event.peak.powerW, suffix: " W"))"
+        notify(title: "MacPulse · Heat detected", body: message, id: event.id.uuidString, category: "heat")
+    }
+
+    private func notify(title: String, body: String, id: String, category: String) {
+        let center = UNUserNotificationCenter.current()
+        let open = UNNotificationAction(identifier: "open", title: category == "heat" ? "Open Heat Log" : "Open Summary",
+                                        options: [.foreground])
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: category, actions: [open], intentIdentifiers: [])
+        ])
+        Task { @MainActor in
+            let settings = await center.notificationSettings()
+            var allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            if settings.authorizationStatus == .notDetermined, !isolated {
+                allowed = (try? await center.requestAuthorization(options: [.alert, .sound])) == true
+            }
+            recordProof("notification \(settings.authorizationStatus.rawValue) alert \(settings.alertSetting.rawValue)")
+            guard allowed else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.categoryIdentifier = category
+            do { try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) }
+            catch { recordProof("notification delivery failed") }
+        }
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
+        let id = UUID(uuidString: response.notification.request.identifier)
+        if response.actionIdentifier != UNNotificationDismissActionIdentifier {
+            Task { @MainActor in self.showHistory(id) }
+        }
+        completionHandler()
     }
 
     private func timer(_ interval: TimeInterval, _ action: @escaping () -> Void) -> Timer {
@@ -251,34 +494,71 @@ final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return timer
     }
 
-    private func showProofMenu() {
-        guard !menuOpen else { return }
-        let dismiss = Timer(timeInterval: 4, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.menu.cancelTracking() }
-        }
-        RunLoop.main.add(dismiss, forMode: .eventTracking)
-        item.button?.performClick(nil)
-        dismiss.invalidate()
-    }
-
     private func installSignals() {
-        let signals = dumpURL == nil ? [SIGTERM, SIGINT] : [SIGTERM, SIGINT, SIGUSR1, SIGUSR2]
+        var signals = [SIGTERM, SIGINT]
+        if dumpURL != nil || proofControl.map({ FileManager.default.fileExists(atPath: $0.path) }) == true {
+            signals += [SIGUSR1, SIGUSR2]
+        }
         for code in signals {
             signal(code, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: code, queue: .main)
             source.setEventHandler { [weak self] in
-                if code == SIGUSR1 {
-                    self?.dumpRequested = true
-                    self?.scanModels(files: true)
-                } else if code == SIGUSR2 {
-                    self?.showProofMenu()
-                } else {
-                    self?.signalExit = 128 + code
+                guard let self else { return }
+                switch code {
+                case SIGUSR1: self.runProofCommand()
+                case SIGUSR2: self.togglePopover()
+                default:
+                    self.signalExit = 128 + code
                     NSApp.terminate(nil)
                 }
             }
             source.resume()
             helpers.append(source)
         }
+    }
+
+    private func runProofCommand() {
+        if let url = proofControl, let raw = try? String(contentsOf: url, encoding: .utf8) {
+            let parts = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+            switch parts.first {
+            case "dark": appearanceOverride = NSAppearance(named: .darkAqua)
+            case "light": appearanceOverride = NSAppearance(named: .aqua)
+            case "system": appearanceOverride = nil
+            case "panel": showPopover()
+            case "settings":
+                showSettings(SettingsTab.allCases.first(where: { $0.icon == parts.last }))
+            case "history": showHistory()
+            case "close":
+                popover.performClose(nil)
+                Array(windows.values).forEach { $0.close() }
+            default: break
+            }
+        }
+        for window in windows.values { window.appearance = appearanceOverride }
+        popover.appearance = appearanceOverride
+        let result = PillReadings(reading: freshReading, history: history,
+                                  count: lastModels.visible(using: configuration).count,
+                                  config: configuration, hot: tracker.activeID != nil)
+        let popNumber = popover.contentViewController?.view.window?.windowNumber ?? 0
+        let windowInfo = windows.map { "\($0.key.rawValue) \($0.value.windowNumber)" }.sorted().joined(separator: "\n")
+        let pillInfo: String
+        if let button = item.button, let window = button.window {
+            let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+            let top = NSScreen.screens.first?.frame.maxY ?? 0
+            pillInfo = "pill \(Int(rect.minX)),\(Int(top - rect.maxY)),\(Int(ceil(rect.width))),\(Int(ceil(rect.height)))"
+        } else {
+            pillInfo = "pill unavailable"
+        }
+        let modelInfo = lastModels.visible(using: configuration).map {
+            "\(configuration.modelName($0.model)) · \($0.runtime.rawValue) · GPU \(number($0.gpuShare, suffix: "%"))"
+        }.joined(separator: "\n")
+        let dump = "\(result.accessibilityText)\ninterval \(interval)\npopover \(popNumber)\n\(pillInfo)\n\(windowInfo)\n\(modelInfo)\n"
+        if let dumpURL { try? dump.write(to: dumpURL, atomically: true, encoding: .utf8) }
+        if proofControl != nil { try? dump.write(to: directory.appendingPathComponent(".proof-state"), atomically: true, encoding: .utf8) }
+    }
+
+    private func recordProof(_ message: String) {
+        guard let url = proofControl, FileManager.default.fileExists(atPath: url.path) else { return }
+        try? message.write(to: directory.appendingPathComponent(".proof-notification"), atomically: true, encoding: .utf8)
     }
 }
