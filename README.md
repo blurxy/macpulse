@@ -71,10 +71,36 @@ Suggested agent rule
 
 **Before starting a local GPU model or a heavy build, call claim_slot; release when done.**
 
+If claim_slot returns an offload hint and the job is portable, run it on the offload target instead of waiting.
+
 - `mac_status` reports the sample source, its age, temperatures, power, loads, fans, memory pressure and swap, thermal state, heat event state, models, and current holders. The app publishes readings from its existing sampler about every four seconds at the default cadence. With a slower closed interval it publishes on that cadence. When the app is closed, one `macmon pipe -s 1` sample supplies hardware readings. Model and heat event state are unknown in that mode.
 - `why_hot` gives the latest recorded heat event or the event nearest a supplied time. Pass today's local `HH:mm`, a local `YYYY-MM-DD HH:mm:ss`, or ISO 8601 with an explicit UTC offset. Overlapping times match the event's observed interval. Replay and `why_hot` show the slot holders the app observed during the event.
 - `claim_slot` takes `kind` (`gpu_model` or `heavy_build`), a short `reason`, and optional `minutes`, `pid`, and display name `agent`. The display name defaults to the client name. There is one holder per kind. A busy response includes the holder's reason and time remaining. Use `slot_status` to check again before retrying. Keep the returned `hold_id` and pass it to `release_slot` when finished. Holds default to 60 minutes and are capped at 240. With the app closed, set `slotMaxMinutes` in `config.json` to change the shared cap (1–1440 minutes). If you supply a live PID, the hold also expires when that process exits.
 - Clients share the default MacPulse data directory. For an isolated run, pass the same `--data-directory /path/to/scratch` to the app and MCP server. Slot coordination is voluntary. Use short reasons suitable for local logs because the app stores observed reasons in heat history.
+
+### Optional SSH offload target
+
+Add `offload` to `~/Library/Application Support/MacPulse/config.json` or to `config.json` under `--data-directory`. Keep your existing settings alongside it. Omitting `offload` disables the hint and SSH probes.
+
+```json
+{
+  "offload": {
+    "name": "Build box",
+    "sshHost": "user@build-box",
+    "sshOptions": ["-i", "~/.ssh/id_ed25519", "-o", "IdentitiesOnly=yes"],
+    "shell": "posix",
+    "probeCommand": "report-load --json",
+    "portableKinds": "Audio and ML Python, Node, ffmpeg",
+    "notes": "Use the target's scratch directory for inputs and outputs."
+  }
+}
+```
+
+Set `shell` to `posix` or `pwsh`. `sshOptions` is an optional list of individual SSH arguments for the probe. Configure equivalent SSH access for the agent, such as an entry in `~/.ssh/config`. `portableKinds` and `notes` are optional text shown to agents. If you set `probeCommand`, replace `report-load --json` with a command on your target that prints numeric `cpuPercent` and `memFreeGB`, for example `{"cpuPercent":12,"memFreeGB":20}`. Omit the command for a reachability check with `remote_load` set to `null`.
+
+`mac_status` and `check_offload` report the configured target, reachability, probe time, and current load reasons. `claim_slot` includes the hint when the requested slot is busy or when it grants a hold while the Mac is loaded. An existing hold, an active heat event, temperature or power at its configured trigger, memory pressure at warning or higher, or a thermal state of Serious or higher counts as load. A newly granted hold does not count toward its own hint. The probe uses SSH batch mode with a three-second connect timeout and an overall budget of about five seconds. Results are cached for one minute per server process.
+
+MacPulse grants and releases local holds as usual. For a reachable target, the agent can copy portable inputs with SSH or SCP, run the job there, copy the outputs back, and report their locations. Release any local hold if you move the job. Keep Apple-toolchain builds and data that must stay on the Mac local. For a PowerShell target, transfer a `.ps1` script for execution. The hint includes display metadata and numeric metrics. Keep secrets out of the display name and guidance fields.
 
 ## Settings and history
 

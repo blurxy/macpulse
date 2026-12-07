@@ -12,7 +12,9 @@ let package = Package(
         .target(name: "ProcessProbe"),
         .executableTarget(name: "MacPulse", dependencies: ["MacPulseCore", "ProcessProbe"]),
         .executableTarget(name: "macpulse-mcp", dependencies: ["MacPulseCore", .product(name: "MCP", package: "swift-sdk")]),
-        .testTarget(name: "MacPulseCoreTests", dependencies: ["MacPulseCore"], resources: [.process("Fixtures")])
+        .testTarget(name: "MacPulseCoreTests",
+                    dependencies: ["MacPulseCore", "macpulse-mcp", .product(name: "MCP", package: "swift-sdk")],
+                    resources: [.process("Fixtures")])
     ],
     swiftLanguageModes: [.v5]
 )

@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import MacPulseCore
 import MCP
@@ -27,14 +28,16 @@ struct MacPulseServer {
     }
 }
 
-private actor AgentTools {
+actor AgentTools {
     let directory: URL
     let slots: SlotStore
+    private let offloadProbe: OffloadProbe
     private var client = "Agent"
 
-    init(directory: URL) {
+    init(directory: URL, offloadProbe: OffloadProbe = OffloadProbe()) {
         self.directory = directory
         slots = SlotStore(directory: directory)
+        self.offloadProbe = offloadProbe
     }
 
     func setClient(_ name: String) {
@@ -44,11 +47,12 @@ private actor AgentTools {
     }
 
     static let definitions: [Tool] = [
-        tool("mac_status", "Read hardware sensors, freshness, detected models, heat event state and current slot holders."),
+        tool("mac_status", "Read hardware sensors, freshness, detected models, heat event state, slot holders, and any configured offload target."),
+        tool("check_offload", "Check the configured SSH offload target and why the Mac currently counts as loaded."),
         tool("why_hot", "Explain the heat event nearest a local time, or the latest recorded event.", properties: [
             "time": ["type": "string", "description": "Local YYYY-MM-DD HH:mm[:ss], HH:mm[:ss] today, or ISO 8601 with an offset."]
         ]),
-        tool("claim_slot", "Try to reserve one workload slot immediately. Returns a hold ID or the holder and time left.",
+        tool("claim_slot", "Try to reserve one workload slot. Returns a hold ID or the holder and time left, plus any applicable offload hint.",
              properties: [
                 "kind": ["type": "string", "enum": .array(SlotKind.allCases.map { .string($0.rawValue) })],
                 "reason": ["type": "string", "minLength": 1, "maxLength": 240],
@@ -72,14 +76,15 @@ private actor AgentTools {
         ])
     }
 
-    func call(_ request: CallTool.Parameters) -> CallTool.Result {
+    func call(_ request: CallTool.Parameters) async -> CallTool.Result {
         do {
             let args = request.arguments ?? [:]
             let output: Value
             switch request.name {
-            case "mac_status": output = try macStatus()
+            case "mac_status": output = try await macStatus()
+            case "check_offload": output = try await checkOffload()
             case "why_hot": output = try whyHot(args)
-            case "claim_slot": output = try claim(args)
+            case "claim_slot": output = try await claim(args)
             case "release_slot":
                 guard let id = args["hold_id"]?.stringValue, id.hasPrefix("hold:") else {
                     throw ToolError("Supply the hold ID returned by claim_slot.")
@@ -99,7 +104,7 @@ private actor AgentTools {
         }
     }
 
-    private func claim(_ args: [String: Value]) throws -> Value {
+    private func claim(_ args: [String: Value]) async throws -> Value {
         guard let kind = args["kind"]?.stringValue.flatMap(SlotKind.init(rawValue:)),
               let reason = args["reason"]?.stringValue else {
             throw ToolError("Supply kind (gpu_model or heavy_build) and a reason.")
@@ -110,14 +115,34 @@ private actor AgentTools {
         guard args["minutes"] == nil || args["minutes"]?.intValue != nil else { throw ToolError("Minutes must be a positive integer.") }
         guard args["pid"] == nil || (pid ?? 0) > 0 else { throw ToolError("PID must be a positive process ID.") }
         guard args["agent"] == nil || args["agent"]?.stringValue != nil else { throw ToolError("Agent must be a name.") }
-        let config = try Configuration.load(from: directory.appendingPathComponent("config.json"), createIfMissing: false)
+        let config = try loadConfiguration()
+        let deadline = OffloadProbe.deadline()
+        var result: [String: Value]
+        let slotBusy: Bool
         switch try slots.claim(kind: kind, reason: reason, agent: agent, minutes: minutes,
                              cap: config.slotMaxMinutes, pid: pid) {
-        case .held(let hold): return ["status": "held", "hold": holder(hold, includeID: true)]
+        case .held(let hold):
+            result = ["status": "held", "hold": holder(hold, includeID: true)]
+            slotBusy = config.offload != nil && (try? slots.status().contains { $0.id != hold.id }) == true
         case .busy(let hold):
-            return ["status": "busy", "holder": holder(hold),
-                    "message": .string("\(kind.rawValue) is held by \(hold.agent) for \(hold.reason), with \(hold.secondsRemaining(at: .now)) seconds left.")]
+            result = ["status": "busy", "holder": holder(hold),
+                      "message": .string("\(kind.rawValue) is held by \(hold.agent) for \(hold.reason), with \(hold.secondsRemaining(at: .now)) seconds left.")]
+            slotBusy = true
         }
+        guard let target = config.offload else { return .object(result) }
+
+        let earlyCheck = slotBusy ? Task { await offloadProbe.check(target, deadline: deadline) } : nil
+        let readings = await Task.detached { [directory] in
+            try? LocalReadings.read(in: directory, deadline: deadline)
+        }.value
+        let reasons = LocalReadings.loadedReasons(readings, config: config, slotBusy: slotBusy)
+        if !reasons.isEmpty {
+            let check: OffloadProbe.Check
+            if let earlyCheck { check = await earlyCheck.value }
+            else { check = await offloadProbe.check(target, deadline: deadline) }
+            result["offload"] = offloadSummary(target, check: check, reasons: reasons)
+        }
+        return .object(result)
     }
 
     private func holder(_ hold: SlotHold, includeID: Bool = false, at time: Date = .now) -> Value {
@@ -131,43 +156,67 @@ private actor AgentTools {
         return .object(result)
     }
 
-    private func macStatus() throws -> Value {
-        let running = try AgentState.monitorIsRunning(in: directory)
-        let state: AgentState?
-        let sample: SystemSample?
-        var message: String?
-        if running {
-            state = try? JSONDecoder().decode(AgentState.self, from: Data(contentsOf: AgentState.url(in: directory)))
-            sample = state?.sample
-            if state == nil { message = "Waiting for the monitor to publish its first sample." }
-        } else {
-            state = nil
-            do { sample = try OneSample.read() }
-            catch {
-                sample = SystemSample(reading: nil, thermal: Thermal(ProcessInfo.processInfo.thermalState))
-                message = error.localizedDescription
-            }
-        }
+    private func macStatus() async throws -> Value {
+        let local = try LocalReadings.read(in: directory)
+        let state = local.state
+        let sample = local.sample
         let now = Date()
         let reading = sample?.reading
         let hottest = [reading?.temp.cpuTempAvg, reading?.temp.gpuTempAvg].compactMap { $0 }.max()
-        return [
-            "source": running ? "app" : "macmon_one_sample",
+        let holds = try slots.status()
+        var result: [String: Value] = [
+            "source": local.running ? "app" : "macmon_one_sample",
             "sample_time": sample.map { iso($0.time) } ?? .null,
             "sample_age_seconds": sample.map { .double(max(0, now.timeIntervalSince($0.time))) } ?? .null,
-            "fresh": .bool(state?.isFresh(at: now) ?? (!running && sample?.reading != nil)),
-            "message": message.map(Value.string) ?? .null,
+            "fresh": .bool(state?.isFresh(at: now) ?? (!local.running && sample?.reading != nil)),
+            "message": local.message.map(Value.string) ?? .null,
             "hottest_c": numeric(hottest), "hottest_f": numeric(hottest.map(TemperatureUnit.fahrenheit.value)),
             "power_w": numeric(reading?.systemPower),
             "cpu_load_percent": numeric(reading?.cpuUsagePct.map { $0 * 100 }),
             "gpu_load_percent": numeric(reading?.gpuLoad.map { $0 * 100 }),
             "fans": try reading.map { try Value($0.fans) } ?? .null,
             "memory": try reading.map { try Value($0.memory) } ?? .null,
-            "thermal_state": .string(String(describing: sample?.thermal ?? Thermal(ProcessInfo.processInfo.thermalState))),
+            "thermal_state": .string(String(describing: sample?.thermal ?? LocalReadings.thermal)),
             "heat_event_ongoing": state.map { .bool($0.heatEventOngoing) } ?? .null,
             "models": try state.map { try Value($0.models) } ?? .null,
-            "holders": .array(try slots.status().map { holder($0) })
+            "holders": .array(holds.map { holder($0) })
         ]
+        if let config = try? loadConfiguration(), let target = config.offload {
+            let reasons = LocalReadings.loadedReasons(local, config: config, slotBusy: !holds.isEmpty, at: now)
+            let check = await offloadProbe.check(target)
+            result["offload"] = offloadSummary(target, check: check, reasons: reasons)
+        }
+        return .object(result)
+    }
+
+    private func checkOffload() async throws -> Value {
+        let config = try loadConfiguration()
+        guard let target = config.offload else { return ["status": "not_configured"] }
+        async let check = offloadProbe.check(target)
+        let local = try? LocalReadings.read(in: directory)
+        let reasons = LocalReadings.loadedReasons(local, config: config, slotBusy: (try? slots.status().isEmpty) == false)
+        return ["offload": offloadSummary(target, check: await check, reasons: reasons)]
+    }
+
+    private func loadConfiguration() throws -> Configuration {
+        try Configuration.load(from: directory.appendingPathComponent("config.json"), createIfMissing: false)
+    }
+
+    private func offloadSummary(_ target: OffloadTarget, check: OffloadProbe.Check, reasons: [String]) -> Value {
+        var instruction = "Offload portable jobs only (audio or ML Python, Node, ffmpeg, and similar). Never offload Apple-toolchain builds (Xcode, Swift, simulators) or data that must stay on this Mac. Copy inputs with ssh/scp, run on the target, copy outputs back, and report where they landed. Release any local hold if you move the job."
+        if target.shell == .pwsh { instruction += " Ship a .ps1 file instead of quoting PowerShell inline." }
+        var result: [String: Value] = [
+            "name": .string(target.name), "host": .string(target.sshHost), "shell": .string(target.shell.rawValue),
+            "reachable": .bool(check.reachable), "checked_at": iso(check.checkedAt),
+            "loaded_reasons": .array(reasons.map(Value.string)), "instruction": .string(instruction),
+            "remote_load": check.remoteLoad.map {
+                .object(["cpuPercent": .double($0.cpuPercent), "memFreeGB": .double($0.memFreeGB)])
+            } ?? .null
+        ]
+        if let reason = check.failureReason { result["failure_reason"] = .string(reason) }
+        if let kinds = target.portableKinds { result["portable_kinds"] = .string(kinds) }
+        if let notes = target.notes { result["notes"] = .string(notes) }
+        return .object(result)
     }
 
     private func whyHot(_ args: [String: Value]) throws -> Value {
@@ -204,6 +253,36 @@ private actor AgentTools {
 
     private func iso(_ time: Date) -> Value { .string(ISO8601DateFormatter().string(from: time)) }
     private func numeric(_ value: Double?) -> Value { value.map(Value.double) ?? .null }
+}
+
+private struct LocalReadings: Sendable {
+    let running: Bool
+    let state: AgentState?
+    let sample: SystemSample?
+    let message: String?
+
+    static var thermal: Thermal { Thermal(ProcessInfo.processInfo.thermalState) }
+
+    static func read(in directory: URL, deadline: DispatchTime? = nil) throws -> Self {
+        if try AgentState.monitorIsRunning(in: directory) {
+            let state = try? JSONDecoder().decode(AgentState.self, from: Data(contentsOf: AgentState.url(in: directory)))
+            return Self(running: true, state: state, sample: state?.sample,
+                        message: state == nil ? "Waiting for the monitor to publish its first sample." : nil)
+        }
+        do {
+            return Self(running: false, state: nil, sample: try OneSample.read(deadline: deadline), message: nil)
+        } catch {
+            return Self(running: false, state: nil, sample: SystemSample(reading: nil, thermal: thermal),
+                        message: error.localizedDescription)
+        }
+    }
+
+    static func loadedReasons(_ local: Self?, config: Configuration, slotBusy: Bool, at now: Date = .now) -> [String] {
+        let fresh = local?.state?.isFresh(at: now) ?? (local?.running == false)
+        let sample = (fresh ? local?.sample : nil) ?? SystemSample(reading: nil, thermal: thermal)
+        return OffloadLoad.reasons(config: config, sample: sample, heatEventOngoing: fresh && local?.state?.heatEventOngoing == true,
+                                   slotBusy: slotBusy)
+    }
 }
 
 struct ToolError: LocalizedError {

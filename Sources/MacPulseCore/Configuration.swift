@@ -75,6 +75,7 @@ public struct Configuration: Codable, Equatable, Sendable {
     public var weeklySummary = false
     public var lastWeeklySummary: Date?
     public var slotMaxMinutes = SlotStore.defaultCapMinutes
+    public var offload: OffloadTarget?
 
     public init() {}
 

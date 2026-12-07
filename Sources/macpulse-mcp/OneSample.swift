@@ -1,9 +1,12 @@
 import Darwin
+import Dispatch
 import Foundation
 import MacPulseCore
 
 enum OneSample {
-    static func read() throws -> SystemSample {
+    static func read(deadline: DispatchTime? = nil) throws -> SystemSample {
+        let timeout = ToolError("macmon did not return a readable sample within five seconds.")
+        if let deadline, DispatchTime.now() >= deadline { throw timeout }
         guard let executable = MacPulseData.macmon else { throw ToolError("macmon is missing. Install it with brew install macmon.") }
         let pipe = Pipe()
         let process = Process()
@@ -18,11 +21,13 @@ enum OneSample {
         }
 
         let fd = pipe.fileHandleForReading.fileDescriptor
-        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        let deadline = deadline ?? (.now() + .seconds(5))
         var bytes = [UInt8](repeating: 0, count: 4096)
         var data = Data()
-        while ProcessInfo.processInfo.systemUptime < deadline, data.count < 65_536 {
-            let milliseconds = Int32(max(0, (deadline - ProcessInfo.processInfo.systemUptime) * 1000))
+        while data.count < 65_536 {
+            let now = DispatchTime.now()
+            guard now < deadline else { break }
+            let milliseconds = Int32(min(5000, (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000))
             var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let ready = poll(&descriptor, 1, milliseconds)
             if ready < 0, errno == EINTR { continue }
@@ -36,6 +41,6 @@ enum OneSample {
                 return SystemSample(reading: reading, thermal: Thermal(ProcessInfo.processInfo.thermalState))
             }
         }
-        throw ToolError("macmon did not return a readable sample within five seconds.")
+        throw timeout
     }
 }
