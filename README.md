@@ -48,7 +48,13 @@ In Codex, add this to `~/.codex/config.toml`. Replace `/absolute/path` with the 
 command = "/absolute/path/.local/bin/macpulse-mcp"
 ```
 
-MCP clients can use this JSON configuration.
+In the Antigravity CLI, run this command.
+
+```sh
+agy mcp add macpulse "$HOME/.local/bin/macpulse-mcp"
+```
+
+Other MCP clients can use this JSON configuration.
 
 ```json
 {
