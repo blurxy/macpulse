@@ -63,6 +63,12 @@ public struct HeatEvent: Codable, Sendable {
     public var peak: HeatValues
     public let history: [SystemSample]
     public var leaders: ProcessLeaders?
+    public var peakLeaders: ProcessLeaders? = nil
+    public var peakActivityTime: Date? = nil
+    public var modelNames: [Int32: String]? = nil
+    public var peakSample: ReplayPoint? = nil
+    public var timeline: [ReplayPoint]? = nil
+    public var triggers: RecordedTriggers? = nil
 }
 
 public struct HeatTracker {
@@ -127,7 +133,7 @@ public struct HeatTracker {
         config = next
     }
 
-    public mutating func observe(_ values: HeatValues, at time: Date, history: [SystemSample] = [],
+    public mutating func observe(_ values: HeatValues, at time: Date, history: @autoclosure () -> [SystemSample] = [],
                                  maximumGap: TimeInterval? = nil) -> Change? {
         let crossed = Set(Sensor.allCases.filter { sensor in
             guard sensor != .thermal || config.watchThermal else { return false }
@@ -163,7 +169,7 @@ public struct HeatTracker {
             candidate = nil
             let started = HeatEvent(id: UUID(), start: pending.start, end: time, ended: false,
                                     crossings: pending.crossing.peaks(with: crossing),
-                                    peak: pending.peak, history: history, leaders: nil)
+                                    peak: pending.peak, history: history(), leaders: nil)
             current = started
             return .started(started)
         }

@@ -7,6 +7,10 @@ struct SettingsView: View {
     var login: (Bool) -> Void
     var export: () -> Void
     var openSummary: () -> Void
+    var loadTriggers: () -> Void
+    @State private var estimate = 0
+    @State private var temperatureBins = [Int]()
+    @State private var powerBins = [Int]()
 
     private var config: Configuration { dashboard.configuration }
 
@@ -33,6 +37,9 @@ struct SettingsView: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if let error = dashboard.configurationError {
+                        Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                    }
                     switch dashboard.settingsTab {
                     case .general: general
                     case .triggers: triggers
@@ -104,15 +111,15 @@ struct SettingsView: View {
 
     private var triggers: some View {
         VStack(alignment: .leading, spacing: 10) {
-            SectionHeading(title: "Record a heat event when…") { EmptyView() }
+            SectionHeading(title: "Record a heat event when…") { Tag(label: "7-day history · derived") }
             group {
                 threshold("Temperature reaches", displayed: config.temperatureUnit.display(config.temperatureC),
                           key: \.temperatureC, range: min(45, config.temperatureC)...max(110, config.temperatureC),
-                          axis: [45, 80, 110].map { config.temperatureUnit.display($0) })
+                          axis: temperatureAxis, bins: temperatureBins)
                 Divider()
                 threshold("or power reaches", displayed: number(config.powerW, suffix: " W"),
                           key: \.powerW, range: min(5, config.powerW)...max(100, config.powerW),
-                          axis: ["5 W", "50 W", "100 W"])
+                          axis: powerAxis, bins: powerBins)
                 Divider()
                 row("Must last at least", detail: "0 s records every observed spike") {
                     Picker("Minimum duration", selection: binding(\.minimumHeatSeconds)) {
@@ -125,17 +132,74 @@ struct SettingsView: View {
                         .toggleStyle(.switch).labelsHidden()
                 }
             }
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "clock")
+                Text(dashboard.history.triggerMinutes.isEmpty
+                     ? "No minute history in the last 7 days."
+                     : "These settings would have recorded about \(estimate) \(estimate == 1 ? "event" : "events") in the last 7 days.")
+                Spacer()
+                Tag(label: "derived")
+            }
+            .foregroundStyle(.secondary).padding(9)
+            .background(Palette.card, in: RoundedRectangle(cornerRadius: 7))
+            .help("Estimated from per-minute peaks. Short spikes and sample gaps can change the count.")
+        }
+        .onAppear(perform: loadTriggers)
+        .task(id: EstimateKey(config: config, lastMinute: dashboard.history.triggerMinutes.last?.id,
+                              total: dashboard.history.triggerMinutes.count)) {
+            let source = dashboard.history.triggerMinutes
+            let config = config
+            let temp = tempRange
+            let power = powerRange
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            let values = await Task.detached(priority: .utility) {
+                (TriggerPreview.count(source, configuration: config),
+                 TriggerPreview.histogram(source.compactMap(\.hottest), in: temp),
+                 TriggerPreview.histogram(source.compactMap(\.maxPower), in: power))
+            }.value
+            guard !Task.isCancelled else { return }
+            (estimate, temperatureBins, powerBins) = values
         }
     }
 
+    private struct EstimateKey: Equatable {
+        var config: Configuration
+        var lastMinute: Int?
+        var total: Int
+    }
+
+    private var tempRange: ClosedRange<Double> { min(45, config.temperatureC)...max(110, config.temperatureC) }
+    private var powerRange: ClosedRange<Double> { min(5, config.powerW)...max(100, config.powerW) }
+    private var temperatureAxis: [String] {
+        let range = tempRange
+        return [range.lowerBound, (range.lowerBound + range.upperBound) / 2, range.upperBound].map(config.temperatureUnit.display)
+    }
+    private var powerAxis: [String] {
+        let range = powerRange
+        return [range.lowerBound, (range.lowerBound + range.upperBound) / 2, range.upperBound].map { number($0, suffix: " W") }
+    }
+
     private func threshold(_ title: String, displayed: String, key: WritableKeyPath<Configuration, Double>,
-                           range: ClosedRange<Double>, axis: [String]) -> some View {
+                           range: ClosedRange<Double>, axis: [String], bins: [Int]) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(title)
                 Spacer()
                 Text(displayed).fontWeight(.semibold).monospacedDigit()
             }
+            GeometryReader { geometry in
+                let peak = max(1, bins.max() ?? 0)
+                HStack(alignment: .bottom, spacing: 3) {
+                    ForEach(Array(bins.enumerated()), id: \.offset) { index, count in
+                        let binTop = range.lowerBound + (range.upperBound - range.lowerBound) * Double(index + 1) / Double(bins.count)
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(binTop >= config[keyPath: key] ? Color.red.opacity(0.61) : Palette.track)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: max(1, geometry.size.height * CGFloat(count) / CGFloat(peak)))
+                    }
+                }.frame(maxHeight: .infinity, alignment: .bottom)
+            }.frame(height: 24).accessibilityHidden(true)
             Slider(value: binding(key), in: range, step: 1) { Text(title) }.labelsHidden()
             HStack {
                 Text(axis[0]); Spacer()
@@ -192,8 +256,9 @@ struct SettingsView: View {
     }
 
     private var history: some View {
-        group {
-            row("Keep the heat log for", detail: "\(dashboard.history.events.count) recorded events") {
+        VStack(alignment: .leading, spacing: 12) {
+          group {
+            row("Keep the heat log for", detail: "\(dashboard.history.events.count) events · \(bytes(UInt64(dashboard.history.logBytes))) on disk") {
                 Picker("Retention", selection: binding(\.retentionDays)) {
                     ForEach([7, 30, 90], id: \.self) { Text("\($0) days").tag($0) }
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 185)
@@ -204,8 +269,15 @@ struct SettingsView: View {
             }
             Divider()
             row("Export everything", detail: "One row per event, with peaks and top processes") {
-                Button("Export CSV…", action: export).disabled(true)
+                Button("Export CSV…", action: export)
             }
+          }
+          SectionHeading(title: "Weekly heat calendar") { Tag(label: "derived") }
+          group {
+            row("When it was hot", detail: "See hot hours and the processes active in each event") {
+                Button("Open", action: openSummary)
+            }
+          }
         }
     }
 

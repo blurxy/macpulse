@@ -20,6 +20,7 @@ final class Dashboard: ObservableObject {
     @Published var live = LiveReadings()
     @Published var configuration: Configuration
     @Published var loginStatus: String?
+    @Published var configurationError: String?
     @Published var settingsTab = SettingsTab.general
     @Published var replaySelection: UUID?
     @Published var history = HistoryPresentation()
@@ -29,6 +30,10 @@ final class Dashboard: ObservableObject {
 
 struct HistoryPresentation {
     var events: [HeatEvent] = []
+    var todayMinutes: [MinuteSummary] = []
+    var replayMinutes: [MinuteSummary] = []
+    var triggerMinutes: [MinuteSummary] = []
+    var logBytes = 0
 }
 
 struct LiveReadings {

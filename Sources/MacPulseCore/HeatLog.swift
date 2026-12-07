@@ -23,6 +23,20 @@ public struct HeatLog {
         return events.reversed().filter { seen.insert($0.event.id).inserted }.prefix(count).map(\.event)
     }
 
+    public func prune(before cutoff: Date) throws {
+        for file in [url, archive] {
+            let rows = try lines(in: file)
+            let kept = rows.filter { $0.event.end >= cutoff }
+            if kept.count != rows.count { try write(kept, to: file) }
+        }
+    }
+
+    public var bytes: Int {
+        [url, archive].reduce(0) { count, file in
+            count + ((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+    }
+
     public func save(_ event: HeatEvent) throws {
         var current = try lines(in: url)
         if let index = current.firstIndex(where: { $0.event.id == event.id }) {

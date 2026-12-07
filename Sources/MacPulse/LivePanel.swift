@@ -6,6 +6,7 @@ struct LivePanel: View {
     var openHistory: (UUID?) -> Void
     var openSettings: () -> Void
     var quit: () -> Void
+    var resized: (CGFloat) -> Void
     @Environment(\.colorScheme) private var scheme
 
     private var live: LiveReadings { dashboard.live }
@@ -19,15 +20,21 @@ struct LivePanel: View {
                     section { split }
                     section { rings }
                     section { modelList }
+                    section { today }
                     if !live.status.isEmpty {
                         section {
                             ForEach(live.status, id: \.self) { Text($0).foregroundStyle(.secondary) }
                         }
                     }
                 }
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.preference(key: PanelHeight.self, value: [.content: geometry.size.height])
+                    }
+                }
             }
             .defaultScrollAnchor(.top)
-            .frame(maxHeight: 540)
+
             HStack {
                 Button { openHistory(nil) } label: { Label("Heat log", systemImage: "list.bullet") }
                 Spacer()
@@ -38,6 +45,15 @@ struct LivePanel: View {
             .buttonStyle(.plain).foregroundStyle(.secondary)
             .padding(.horizontal, 15).padding(.vertical, 11)
             .overlay(alignment: .top) { Divider() }
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.preference(key: PanelHeight.self, value: [.footer: geometry.size.height])
+                }
+            }
+        }
+        .onPreferenceChange(PanelHeight.self) { sizes in
+            guard let content = sizes[.content], let footer = sizes[.footer] else { return }
+            resized(content + footer)
         }
         .font(.system(size: 12)).monospacedDigit()
         .frame(width: 380)
@@ -201,10 +217,49 @@ struct LivePanel: View {
                         Spacer()
                         Text("\(bytes(model.resident)) · up \(duration(live.time.timeIntervalSince(model.start)))")
                     }.font(.system(size: 10)).foregroundStyle(.secondary)
-                    ProgressView(value: min(100, max(0, model.gpuShare ?? 0)), total: 100)
-                        .progressViewStyle(.linear).tint(Palette.share(index))
-                        .accessibilityLabel("GPU share")
+                    GeometryReader { geometry in
+                        Capsule().fill(Palette.track)
+                            .overlay(alignment: .leading) {
+                                Capsule().fill(Palette.share(index))
+                                    .frame(width: geometry.size.width * min(1, max(0, (model.gpuShare ?? 0) / 100)))
+                            }
+                    }
+                    .frame(height: 4).accessibilityHidden(true)
                 }
+            }
+        }
+    }
+
+    private var today: some View {
+        let day = HeatWeek.calendar.dateInterval(of: .day, for: live.time) ?? DateInterval(start: live.time, duration: 86_400)
+        let events = dashboard.history.events.filter { $0.start < day.end && $0.end >= day.start }
+        let hot = events.reduce(0.0) {
+            $0 + max(0, min($1.end, day.end).timeIntervalSince(max($1.start, day.start)))
+        }
+        return VStack(alignment: .leading, spacing: 7) {
+            SectionHeading(title: "Today") {
+                Text("Hot \(duration(hot)) · \(events.count) \(events.count == 1 ? "event" : "events")")
+                Tag(label: "derived")
+            }
+            HeatDayStrip(day: day, minutes: dashboard.history.todayMinutes, events: events,
+                         selected: nil, now: live.time, configuration: config) { openHistory($0) }
+            ForEach(Array(events.prefix(2)), id: \.id) { event in
+                Button { openHistory(event.id) } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(event.start.formatted(date: .omitted, time: .shortened))
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(config.temperatureUnit.display(event.hottest)) · \(number(event.peak.powerW, suffix: " W"))")
+                                .fontWeight(.semibold)
+                            if !event.topNames.isEmpty {
+                                Text(event.topNames.joined(separator: ", ")).font(.system(size: 10))
+                                    .foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.secondary)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
             }
         }
     }
@@ -214,6 +269,15 @@ struct LivePanel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14).padding(.vertical, 10)
             .overlay(alignment: .top) { Divider().opacity(0.7) }
+    }
+}
+
+private struct PanelHeight: PreferenceKey {
+    enum Part { case content, footer }
+    static let defaultValue: [Part: CGFloat] = [:]
+
+    static func reduce(value: inout [Part: CGFloat], nextValue: () -> [Part: CGFloat]) {
+        value.merge(nextValue()) { _, latest in latest }
     }
 }
 
