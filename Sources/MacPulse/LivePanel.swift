@@ -20,6 +20,11 @@ struct LivePanel: View {
                     section { split }
                     section { rings }
                     section { modelList }
+                    section {
+                        let time = Date()
+                        AgentsRow(rows: live.agentHolds?.map { ObservedHold(hold: $0, observedAt: time) },
+                                  empty: "No slots held")
+                    }
                     section { today }
                     if !live.status.isEmpty {
                         section {

@@ -74,6 +74,7 @@ public struct Configuration: Codable, Equatable, Sendable {
     public var retentionDays = 30
     public var weeklySummary = false
     public var lastWeeklySummary: Date?
+    public var slotMaxMinutes = SlotStore.defaultCapMinutes
 
     public init() {}
 
@@ -97,10 +98,10 @@ public struct Configuration: Codable, Equatable, Sendable {
         try encoder.encode(self).write(to: url, options: .atomic)
     }
 
-    public static func load(from url: URL) throws -> Self {
+    public static func load(from url: URL, createIfMissing: Bool = true) throws -> Self {
         let defaults = Self()
         guard FileManager.default.fileExists(atPath: url.path) else {
-            try defaults.save(to: url)
+            if createIfMissing { try defaults.save(to: url) }
             return defaults
         }
         var values = try JSONSerialization.jsonObject(with: JSONEncoder().encode(defaults)) as? [String: Any] ?? [:]
@@ -121,6 +122,7 @@ public struct Configuration: Codable, Equatable, Sendable {
               (0.5...10).contains(config.snapshotSeconds),
               (500_000...20_000_000).contains(config.logBytes),
               [7, 30, 90].contains(config.retentionDays),
+              (1...1440).contains(config.slotMaxMinutes),
               config.thermalThreshold >= .fair else {
             throw CocoaError(.fileReadCorruptFile)
         }

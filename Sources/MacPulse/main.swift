@@ -8,8 +8,7 @@ MainActor.assumeIsolated {
         return URL(fileURLWithPath: arguments[index + 1])
     }
 
-    let support = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/MacPulse")
+    let support = MacPulseData.directory
     let label = Monitor.agentLabel
     let legacyAgent = arguments.isEmpty && FileManager.default.fileExists(atPath: Monitor.agentFile.path)
     if legacyAgent {

@@ -145,10 +145,7 @@ struct HistoryView: View {
     }
 
     private func eventDetail(_ event: HeatEvent) -> some View {
-        let cause = Attribution.cause(hot: true, hasReading: true, leaders: event.topProcesses,
-                                      names: event.modelNames ?? [:], gpuBusy: (event.peakSample?.gpuLoad ?? 0) >= 0.20 ||
-                                         (event.topProcesses?.gpu.first.map { event.modelNames?[$0.pid] != nil } ?? false),
-                                      past: true)
+        let cause = event.derivedCause
         let highlights = highlights(event)
         let points = event.series
         let thresholds = event.triggers ?? RecordedTriggers(config)
@@ -170,6 +167,7 @@ struct HistoryView: View {
                 fact("Thermal \(event.peak.thermal.label)")
                 if !event.ended { fact("Last seen hot") }
             }
+            AgentsRow(rows: event.agentHolds, empty: "No holders observed")
             HStack(alignment: .top, spacing: 18) {
                 VStack(alignment: .leading, spacing: 7) {
                     chart("Hottest temp · trigger \(config.temperatureUnit.display(thresholds.temperatureC))",

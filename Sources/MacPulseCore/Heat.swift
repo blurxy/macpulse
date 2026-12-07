@@ -69,6 +69,7 @@ public struct HeatEvent: Codable, Sendable {
     public var peakSample: ReplayPoint? = nil
     public var timeline: [ReplayPoint]? = nil
     public var triggers: RecordedTriggers? = nil
+    public var agentHolds: [ObservedHold]? = nil
 }
 
 public struct HeatTracker {

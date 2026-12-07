@@ -42,6 +42,7 @@ struct LiveReadings {
     var models: [ModelRow] = []
     var leaders: ProcessLeaders?
     var activeEvent: HeatEvent?
+    var agentHolds: [SlotHold]?
     var status: [String] = []
     var reading: MacmonReading? { sample?.reading }
     var time: Date { sample?.time ?? .now }
@@ -114,5 +115,29 @@ struct SectionHeading<Trailing: View>: View {
             Spacer()
             trailing.font(.system(size: 10)).foregroundStyle(.secondary)
         }
+    }
+}
+
+struct AgentsRow: View {
+    let rows: [ObservedHold]?
+    let empty: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            SectionHeading(title: "Agents") { EmptyView() }
+            if let rows, !rows.isEmpty {
+                ForEach(rows) { row in
+                    let hold = row.hold
+                    let label = "\(hold.agent) · \(hold.reason) · \(duration(hold.expiresAt.timeIntervalSince(row.observedAt))) left"
+                    Text(label)
+                        .lineLimit(1)
+                        .help(label)
+                }
+            } else {
+                Text(rows == nil ? "No slot data" : empty)
+            }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
     }
 }

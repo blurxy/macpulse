@@ -20,6 +20,10 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
     private let dumpURL: URL?
     private let dashboard: Dashboard
     private let storage: HistoryStorage
+    private let slots: SlotStore
+    private let agentStateURL: URL
+    private var agentStateWriter = AgentStateWriter()
+    private var agentStateError: String?
     private var minute = MinuteAccumulator()
     private var latestPersistedEvent: Date?
     private var lastPrunedDay: Date?
@@ -79,6 +83,8 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
 
     init(directory: URL, isolated: Bool, dumpURL: URL?) {
         self.directory = directory
+        slots = SlotStore(directory: directory)
+        agentStateURL = AgentState.url(in: directory)
         self.isolated = isolated
         self.dumpURL = dumpURL
         let legacy = !isolated && FileManager.default.fileExists(atPath: Self.agentFile.path)
@@ -110,6 +116,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
             NSApp.terminate(nil)
             return
         }
+        try? FileManager.default.removeItem(at: agentStateURL)
         do { events = try storage.recent().filter { $0.end >= retentionCutoff } }
         catch { logStatus = "Could not read the heat log." }
         if let button = item.button {
@@ -339,6 +346,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
             switch change {
             case .started(var event):
                 event.triggers = RecordedTriggers(configuration)
+                event.agentHolds = observedHolds(at: sample.time)
                 let active = history.filter { $0.time >= event.start }.map(ReplayPoint.init)
                 event.peakSample = active.max { $1.isHigherLoad(than: $0) } ?? ReplayPoint(sample)
                 event.timeline = [ReplayPoint(sample)]
@@ -352,6 +360,10 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
                     event.peakActivityTime = previous.peakActivityTime
                     event.modelNames = previous.modelNames
                     event.triggers = previous.triggers
+                    let recorded = previous.agentHolds ?? []
+                    let knownIDs = Set(recorded.map(\.id))
+                    let newHolds = event.ended ? [] : observedHolds(at: sample.time).filter { !knownIDs.contains($0.id) }
+                    event.agentHolds = Array((recorded + newHolds).suffix(128))
                     let point = ReplayPoint(sample)
                     event.peakSample = previous.peakSample.flatMap { point.isHigherLoad(than: $0) ? nil : $0 } ?? point
                     if let sum = event.peakActivityTime, let peak = event.peakSample, abs(peak.time.timeIntervalSince(sum)) > 5 {
@@ -374,7 +386,32 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
                 }
             }
         }
+        publishAgentState(at: sample.time)
         render()
+    }
+
+    private func observedHolds(at time: Date) -> [ObservedHold] {
+        ((try? slots.status()) ?? []).filter { $0.claimedAt <= time && time < $0.expiresAt }
+            .map { ObservedHold(hold: $0, observedAt: time) }
+    }
+
+    private func publishAgentState(at time: Date) {
+        let reading = freshReading
+        let models = lastModels.visible(using: configuration).map {
+            AgentModel(name: configuration.modelName($0.model), runtime: $0.runtime,
+                       memoryBytes: $0.resident, gpuSharePercent: $0.gpuShare)
+        }
+        let state = AgentState(publishedAt: time,
+                               sample: SystemSample(time: reading == nil ? time : lastSample?.time ?? time,
+                                                    reading: reading, thermal: thermal),
+                               intervalSeconds: Double(interval) / 1000,
+                               heatEventOngoing: tracker.activeID != nil, models: models)
+        do {
+            try agentStateWriter.publish(state, to: agentStateURL, uptime: ProcessInfo.processInfo.systemUptime)
+            agentStateError = nil
+        } catch {
+            agentStateError = "Could not publish agent status."
+        }
     }
 
     private func leadIn() -> [SystemSample] {
@@ -519,10 +556,14 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         if item.length != width { item.length = width }
         item.button?.setAccessibilityLabel(pillReadings.accessibilityText)
         if highFrequency {
+            let agentHolds: [SlotHold]?
+            do { agentHolds = try slots.status() }
+            catch { agentHolds = nil }
             dashboard.live = LiveReadings(sample: SystemSample(time: lastSample?.time ?? .now, reading: reading,
                                                               thermal: thermal),
                                           history: history, models: lastModels, leaders: latestLeaders,
-                                          activeEvent: active, status: [macmonStatus, configStatus, logStatus, minuteStatus].compactMap { $0 })
+                                          activeEvent: active, agentHolds: agentHolds,
+                                          status: [macmonStatus, configStatus, logStatus, minuteStatus, agentStateError].compactMap { $0 })
         }
     }
 

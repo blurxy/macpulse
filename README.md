@@ -12,7 +12,7 @@ MacPulse and its macmon sensor child run without sudo. On an M2 Pro they used **
 
 ## Build and run
 
-Use an Apple Silicon Mac with macOS 14.4 or later and Swift 5.10 or later. The proof run used macmon 0.12.2.
+Use an Apple Silicon Mac with macOS 14.4 or later and Swift 6.4 or later. The proof run used macmon 0.12.2.
 
 ```sh
 brew install macmon
@@ -24,6 +24,51 @@ open build/MacPulse.app
 The script builds a release bundle and signs it ad hoc. **Settings → General → Launch at login** registers the app with macOS. macOS may ask you to allow MacPulse in System Settings → General → Login Items. On releases with menu bar visibility controls, allow MacPulse in System Settings → Menu Bar if the pill is hidden.
 
 For crash recovery, you can opt into the legacy LaunchAgent with `scripts/agent.sh install`. It starts MacPulse at login and restarts it after unsuccessful exits. The Settings login preference applies to agent-managed starts as well. **Quit** exits cleanly. Use `scripts/agent.sh start` after Quit when agent login is enabled, `scripts/agent.sh restart` after rebuilding, and `scripts/agent.sh uninstall` to remove the agent. Launch the bundle with `open` or Finder for a manual start.
+
+## Use with agents
+
+Build the local stdio MCP executable and install it to a stable path. Run these commands from the MacPulse checkout.
+
+```sh
+swift build -c release --product macpulse-mcp
+mkdir -p "$HOME/.local/bin"
+install -m 755 "$(swift build -c release --show-bin-path)/macpulse-mcp" "$HOME/.local/bin/macpulse-mcp"
+```
+
+In Claude Code, run:
+
+```sh
+claude mcp add --transport stdio --scope user macpulse -- "$HOME/.local/bin/macpulse-mcp"
+```
+
+In Codex, add this to `~/.codex/config.toml`. Replace `/absolute/path` with the absolute path to your home directory.
+
+```toml
+[mcp_servers.macpulse]
+command = "/absolute/path/.local/bin/macpulse-mcp"
+```
+
+For MCP clients that accept JSON:
+
+```json
+{
+  "mcpServers": {
+    "macpulse": {
+      "command": "/absolute/path/.local/bin/macpulse-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+Suggested agent rule
+
+**Before starting a local GPU model or a heavy build, call claim_slot; release when done.**
+
+- `mac_status` reports the sample source, its age, temperatures, power, loads, fans, memory pressure and swap, thermal state, heat event state, models, and current holders. The app publishes readings from its existing sampler about every four seconds at the default cadence. With a slower closed interval it publishes on that cadence. When the app is closed, one `macmon pipe -s 1` sample supplies hardware readings. Model and heat event state are unknown in that mode.
+- `why_hot` gives the latest recorded heat event or the event nearest a supplied time. Pass today's local `HH:mm`, a local `YYYY-MM-DD HH:mm:ss`, or ISO 8601 with an explicit UTC offset. Overlapping times match the event's observed interval. Replay and `why_hot` show the slot holders the app observed during the event.
+- `claim_slot` takes `kind` (`gpu_model` or `heavy_build`), a short `reason`, and optional `minutes`, `pid`, and display name `agent`. The display name defaults to the client name. There is one holder per kind. A busy response includes the holder's reason and time remaining. Use `slot_status` to check again before retrying. Keep the returned `hold_id` and pass it to `release_slot` when finished. Holds default to 60 minutes and are capped at 240. With the app closed, set `slotMaxMinutes` in `config.json` to change the shared cap (1–1440 minutes). If you supply a live PID, the hold also expires when that process exits.
+- Clients share the default MacPulse data directory. For an isolated run, pass the same `--data-directory /path/to/scratch` to the app and MCP server. Slot coordination is voluntary. Use short reasons suitable for local logs because the app stores observed reasons in heat history.
 
 ## Settings and history
 
@@ -44,3 +89,5 @@ Settings take effect as you change them and are stored in `~/Library/Application
 ## License
 
 MacPulse is source-available and free for noncommercial use under PolyForm Strict 1.0.0. The license prohibits redistribution, modified versions, and commercial use. Get MacPulse only from its GitHub repository. See [LICENSE.md](LICENSE.md).
+
+[Third-party licenses and notices](THIRD_PARTY_NOTICES.md) cover the MCP executable's dependencies.

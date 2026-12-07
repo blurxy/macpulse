@@ -51,6 +51,13 @@ public struct RecordedTriggers: Codable, Sendable {
 }
 
 public extension HeatEvent {
+    var derivedCause: String {
+        Attribution.cause(hot: true, hasReading: true, leaders: topProcesses, names: modelNames ?? [:],
+                          gpuBusy: (peakSample?.gpuLoad ?? 0) >= 0.20 ||
+                              (topProcesses?.gpu.first.map { modelNames?[$0.pid] != nil } ?? false),
+                          past: true)
+    }
+
     var topProcesses: ProcessLeaders? { peakLeaders ?? leaders }
 
     var hottest: Double? { [peak.cpuC, peak.gpuC].compactMap { $0 }.max() }

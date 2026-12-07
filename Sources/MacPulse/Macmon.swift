@@ -23,10 +23,7 @@ final class Macmon {
 
     func start() {
         guard !stopping, child == nil else { return }
-        let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
-        let dirs = (path.split(separator: ":").map(String.init) + ["/opt/homebrew/bin", "/usr/local/bin"])
-            .filter { $0.hasPrefix("/") }
-        guard let executable = dirs.map({ $0 + "/macmon" }).first(where: FileManager.default.isExecutableFile) else {
+        guard let executable = MacPulseData.macmon else {
             onStatus("macmon not found: brew install macmon")
             scheduleRestart()
             return
@@ -34,7 +31,7 @@ final class Macmon {
 
         let process = Process()
         let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: executable)
+        process.executableURL = executable
         process.arguments = ["pipe", "-i", String(interval)]
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
