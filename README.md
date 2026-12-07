@@ -35,7 +35,7 @@ mkdir -p "$HOME/.local/bin"
 install -m 755 "$(swift build -c release --show-bin-path)/macpulse-mcp" "$HOME/.local/bin/macpulse-mcp"
 ```
 
-In Claude Code, run:
+Register the server in Claude Code.
 
 ```sh
 claude mcp add --transport stdio --scope user macpulse -- "$HOME/.local/bin/macpulse-mcp"
@@ -48,7 +48,7 @@ In Codex, add this to `~/.codex/config.toml`. Replace `/absolute/path` with the 
 command = "/absolute/path/.local/bin/macpulse-mcp"
 ```
 
-For MCP clients that accept JSON:
+MCP clients can use this JSON configuration.
 
 ```json
 {
