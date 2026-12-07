@@ -51,6 +51,9 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
     private var discoveryTimer: Timer?
     private var activityTimer: Timer?
     private var sensorTimer: Timer?
+    private var diskTimer: Timer?
+    private var diskWatch = DiskWatch(lastAlert: UserDefaults.standard.object(forKey: "lastDiskAlert") as? Date)
+    private var diskStatus: String?
     private var thermalObserver: NSObjectProtocol?
     private var modelScanPending = false
     private var modelScanRequested = false
@@ -146,6 +149,8 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         scanModels(files: true)
         discoveryTimer = timer(configuration.modelScanSeconds) { [weak self] in self?.scanModels(files: true) }
         resetSensorTimer()
+        checkDisk()
+        diskTimer = timer(60) { [weak self] in self?.checkDisk() }
         thermalObserver = NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -160,6 +165,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         discoveryTimer?.invalidate()
         activityTimer?.invalidate()
         sensorTimer?.invalidate()
+        diskTimer?.invalidate()
         weeklyTimer?.invalidate()
         storage.flush(minute.current, event: tracker.activeID.flatMap { id in events.first { $0.id == id } })
         if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
@@ -563,7 +569,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
                                                               thermal: thermal),
                                           history: history, models: lastModels, leaders: latestLeaders,
                                           activeEvent: active, agentHolds: agentHolds,
-                                          status: [macmonStatus, configStatus, logStatus, minuteStatus, agentStateError].compactMap { $0 })
+                                          status: [diskStatus, macmonStatus, configStatus, logStatus, minuteStatus, agentStateError].compactMap { $0 })
         }
     }
 
@@ -596,6 +602,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
             scanModels(files: true)
         }
         if previous.alert != next.alert, next.alert == .notificationAndRed { requestNotifications() }
+        if previous.diskFreeAlertGB != next.diskFreeAlertGB { checkDisk() }
         if previous.retentionDays != next.retentionDays {
             pruneHistory(force: true)
             loadArchivedEvents()
@@ -656,6 +663,24 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         notify(title: "MacPulse · Heat detected", body: message, id: event.id.uuidString, category: "heat")
     }
 
+    private func checkDisk() {
+        guard let disk = DiskSpace.read() else { return }
+        let threshold = configuration.diskFreeAlertGB
+        let free = disk.freeGB.formatted(.number.precision(.fractionLength(1)))
+        let previous = diskStatus
+        diskStatus = disk.isLow(thresholdGB: threshold) ? "Disk space low: \(free) GB free" : nil
+        if diskWatch.update(disk, thresholdGB: threshold, at: .now) {
+            if !isolated { UserDefaults.standard.set(diskWatch.lastAlert, forKey: "lastDiskAlert") }
+            if configuration.alert == .notificationAndRed {
+                let limit = threshold.formatted(.number.precision(.fractionLength(0)))
+                notify(title: "MacPulse · Disk space low",
+                       body: "\(free) GB free, below your \(limit) GB warning. Apps that need free space may stop working.",
+                       id: "disk-\(UUID().uuidString)", category: "disk")
+            }
+        }
+        if diskStatus != previous { render() }
+    }
+
     private func notify(title: String, body: String, id: String, category: String) {
         let center = UNUserNotificationCenter.current()
         Task { @MainActor in
@@ -683,8 +708,9 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler completionHandler: @escaping () -> Void) {
         let id = UUID(uuidString: response.notification.request.identifier)
-        let weekly = response.notification.request.content.categoryIdentifier == "weekly"
-        if response.actionIdentifier != UNNotificationDismissActionIdentifier {
+        let category = response.notification.request.content.categoryIdentifier
+        let weekly = category == "weekly"
+        if response.actionIdentifier != UNNotificationDismissActionIdentifier, category != "disk" {
             Task { @MainActor in
                 if weekly { self.showWeekly() }
                 else { self.showHistory(id) }

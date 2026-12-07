@@ -101,6 +101,13 @@ struct SettingsView: View {
                     }.labelsHidden().frame(width: 178)
                 }
                 Divider()
+                row("Warn when free disk is below") {
+                    Picker("Low disk warning", selection: binding(\.diskFreeAlertGB)) {
+                        Text("Off").tag(0.0)
+                        ForEach([5.0, 10, 20, 50], id: \.self) { Text("\(Int($0)) GB").tag($0) }
+                    }.labelsHidden().frame(width: 178)
+                }
+                Divider()
                 row("Launch at login", detail: dashboard.loginStatus) {
                     Toggle("Launch at login", isOn: Binding(get: { config.launchAtLogin ?? false }, set: login))
                         .toggleStyle(.switch).labelsHidden()

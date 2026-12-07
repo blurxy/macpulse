@@ -76,6 +76,7 @@ public struct Configuration: Codable, Equatable, Sendable {
     public var lastWeeklySummary: Date?
     public var slotMaxMinutes = SlotStore.defaultCapMinutes
     public var offload: OffloadTarget?
+    public var diskFreeAlertGB: Double = 10
 
     public init() {}
 
@@ -124,6 +125,7 @@ public struct Configuration: Codable, Equatable, Sendable {
               (500_000...20_000_000).contains(config.logBytes),
               [7, 30, 90].contains(config.retentionDays),
               (1...1440).contains(config.slotMaxMinutes),
+              (0...10_000).contains(config.diskFreeAlertGB),
               config.thermalThreshold >= .fair else {
             throw CocoaError(.fileReadCorruptFile)
         }

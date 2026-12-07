@@ -47,7 +47,7 @@ actor AgentTools {
     }
 
     static let definitions: [Tool] = [
-        tool("mac_status", "Read hardware sensors, freshness, detected models, heat event state, slot holders, and any configured offload target."),
+        tool("mac_status", "Read hardware sensors, free disk space, freshness, detected models, heat event state, slot holders, and any configured offload target."),
         tool("check_offload", "Check the configured SSH offload target and why the Mac currently counts as loaded."),
         tool("why_hot", "Explain the heat event nearest a local time, or the latest recorded event.", properties: [
             "time": ["type": "string", "description": "Local YYYY-MM-DD HH:mm[:ss], HH:mm[:ss] today, or ISO 8601 with an offset."]
@@ -181,7 +181,16 @@ actor AgentTools {
             "models": try state.map { try Value($0.models) } ?? .null,
             "holders": .array(holds.map { holder($0) })
         ]
-        if let config = try? loadConfiguration(), let target = config.offload {
+        let config = try? loadConfiguration()
+        if let disk = DiskSpace.read() {
+            let threshold = config?.diskFreeAlertGB ?? Configuration().diskFreeAlertGB
+            result["disk"] = .object([
+                "free_bytes": .int(Int(disk.freeBytes)), "total_bytes": .int(Int(disk.totalBytes)),
+                "free_gb": .double((disk.freeGB * 10).rounded() / 10), "low_threshold_gb": .double(threshold),
+                "low": .bool(disk.isLow(thresholdGB: threshold))
+            ])
+        }
+        if let config, let target = config.offload {
             let reasons = LocalReadings.loadedReasons(local, config: config, slotBusy: !holds.isEmpty, at: now)
             let check = await offloadProbe.check(target)
             result["offload"] = offloadSummary(target, check: check, reasons: reasons)
