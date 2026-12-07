@@ -1,18 +1,18 @@
 import Foundation
 
-public struct MacmonReading: Codable {
-    public struct Temperatures: Codable {
+public struct MacmonReading: Codable, Sendable {
+    public struct Temperatures: Codable, Sendable {
         public let cpuTempAvg: Double?
         public let gpuTempAvg: Double?
     }
 
-    public struct Fan: Codable {
+    public struct Fan: Codable, Sendable {
         public let name: String
         public let rpm: Int
         public let maxRpm: Int
     }
 
-    public struct Memory: Codable {
+    public struct Memory: Codable, Sendable {
         public let ramTotal: UInt64
         public let ramUsage: UInt64
         public let swapTotal: UInt64
@@ -43,7 +43,7 @@ public struct MacmonReading: Codable {
     }
 }
 
-public enum Thermal: Int, Codable, Comparable {
+public enum Thermal: Int, Codable, Sendable, Comparable {
     case nominal, fair, serious, critical
 
     public init(_ value: ProcessInfo.ThermalState) {
@@ -53,7 +53,7 @@ public enum Thermal: Int, Codable, Comparable {
     public static func < (lhs: Thermal, rhs: Thermal) -> Bool { lhs.rawValue < rhs.rawValue }
 }
 
-public struct SystemSample: Codable {
+public struct SystemSample: Codable, Sendable {
     public let time: Date
     public let reading: MacmonReading?
     public let thermal: Thermal
@@ -62,50 +62,5 @@ public struct SystemSample: Codable {
         self.time = time
         self.reading = reading
         self.thermal = thermal
-    }
-}
-
-public struct Configuration: Codable {
-    public var temperatureC: Double = 90
-    public var powerW: Double = 30
-    public var thermalThreshold: Thermal = .serious
-    public var temperatureHysteresisC: Double = 5
-    public var powerHysteresisW: Double = 4
-    public var cooldownSeconds: TimeInterval = 20
-    public var sampleIntervalMS: Int = 4_000
-    public var modelScanSeconds: TimeInterval = 45
-    public var snapshotSeconds: TimeInterval = 2
-    public var logBytes: Int = 2_000_000
-
-    public init() {}
-
-    public static func load(from url: URL) throws -> Self {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let defaults = try encoder.encode(Self())
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            try defaults.write(to: url, options: .atomic)
-            return Self()
-        }
-        let data = try Data(contentsOf: url)
-        var values = try JSONSerialization.jsonObject(with: defaults) as? [String: Any] ?? [:]
-        guard let userValues = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        values.merge(userValues) { _, supplied in supplied }
-        let config = try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: values))
-        guard (1...150).contains(config.temperatureC),
-              (1...500).contains(config.powerW),
-              (0...config.temperatureC).contains(config.temperatureHysteresisC),
-              (0...config.powerW).contains(config.powerHysteresisW),
-              (0...600).contains(config.cooldownSeconds),
-              (1_000...60_000).contains(config.sampleIntervalMS),
-              (10...600).contains(config.modelScanSeconds),
-              (0.5...10).contains(config.snapshotSeconds),
-              (500_000...20_000_000).contains(config.logBytes),
-              config.thermalThreshold >= .fair else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        return config
     }
 }

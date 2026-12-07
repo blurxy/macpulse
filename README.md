@@ -1,55 +1,46 @@
 # MacPulse
 
-MacPulse is an Apple Silicon menu bar monitor. It shows temperatures, power and running local models. When the Mac crosses a heat threshold, it records when the spell started, peak readings and the processes that were active at the crossing.
+MacPulse is a native Apple Silicon menu bar monitor for local AI workloads. It shows the hottest CPU or GPU temperature, total power, detected models, and memory pressure. Click the pill for live process attribution, sensor graphs, and the day's heat events.
+
+![MacPulse live panel on Apple Silicon](proof/v2/panel-live-model.png)
+
+## Why MacPulse
+
+MacPulse identifies supported local models by name and shows which model or process was active when the Mac heated up. The heat log records process activity at a threshold crossing, captures activity near the peak when available, and replays the sensor readings around the event. The published feature lists for Stats, macmon, and iStat Menus cover general system and process monitoring. They don't list model-name attribution paired with threshold-triggered process replay. [Stats](https://github.com/exelban/stats#features) · [macmon](https://github.com/vladkens/macmon#-features) · [iStat Menus](https://bjango.com/mac/istatmenus/)
+
+MacPulse and its macmon sensor child run without sudo. On an M2 Pro they used **0.81% of one CPU core** combined over a 605-second closed-panel run at the default four-second cadence. The verification report includes the open-panel CPU measurement and memory footprints. [Verification report](proof/REPORT-v2.md)
 
 ## Build and run
 
-Use macOS 14.4 or newer, the Swift 5.10 toolchain or newer, and [macmon](https://github.com/vladkens/macmon) 0.12.2. Install macmon with `brew install macmon`.
+Use an Apple Silicon Mac with macOS 14.4 or later and Swift 5.10 or later. The proof run used macmon 0.12.2.
 
 ```sh
+brew install macmon
 swift test
 scripts/bundle.sh
-scripts/agent.sh install   # once: run under launchd, start at login
+open build/MacPulse.app
 ```
 
-### Keeping it running
+The script builds a release bundle and signs it ad hoc. **Settings → General → Launch at login** registers the app with macOS. macOS may ask you to allow MacPulse in System Settings → General → Login Items. On releases with menu bar visibility controls, allow MacPulse in System Settings → Menu Bar if the pill is hidden.
 
-MacPulse runs as a LaunchAgent (`~/Library/LaunchAgents/app.macpulse.monitor.plist`, `KeepAlive` on unsuccessful exit):
+For crash recovery, you can opt into the legacy LaunchAgent with `scripts/agent.sh install`. It starts MacPulse at login and restarts it after unsuccessful exits. The Settings login preference applies to agent-managed starts as well. **Quit** exits cleanly. Use `scripts/agent.sh start` after Quit when agent login is enabled, `scripts/agent.sh restart` after rebuilding, and `scripts/agent.sh uninstall` to remove the agent. Launch the bundle with `open` or Finder for a manual start.
 
-- A crash, `SIGKILL` or `SIGTERM` brings it back within about 10 seconds.
-- **Quit** from its menu exits cleanly and it stays quit until the next login.
-- Opening the app (Finder, `open build/MacPulse.app`, Spotlight) hands off to launchd, so the running copy is always the supervised one.
-- `scripts/agent.sh start` starts it after a Quit, `restart` restarts it after a rebuild or a config edit, `uninstall` removes the agent.
+## Settings and history
 
-Never start `Contents/MacOS/MacPulse` from a shell: that copy is unsupervised and dies with the shell's session. Use `open`, `scripts/agent.sh` or `launchctl kickstart`.
+- **General** sets the menu bar fields, °C or °F, the closed interval (2, 4, or 8 seconds), the login item, and the heat alert style. System sensors refresh about once a second while a panel or window is visible. Process activity refreshes about every two seconds. With every window closed, the app uses the chosen interval, checks for local models on a slower discovery timer, and takes activity snapshots around heat events.
+- **Heat triggers** starts at 85°C, 40 W, or macOS reporting Serious. The optional minimum duration applies to temperature and power. A macOS thermal trigger can start an event immediately. The seven-day histograms and approximate event count use recorded minute maxima. Short spikes, timing within a minute, or missing readings can change that estimate.
+- **Models** enables or disables discovery for mlx_lm, mlx-whisper, and Ollama. Rename or hide discovered models from the panel and count. GPU share uses observed GPU time over the process sampling window.
+- **History** keeps 7, 30, or 90 days of local history, subject to byte caps. The optional summary covers the previous week and is due Monday at 9:00 local time. A running MacPulse can deliver it after wake. Export CSV writes one row per retained heat event with its peaks and top processes.
 
-The bundle is ad hoc signed and uses the menu bar without a Dock icon. Click its title for **Local models**, **System** and **Heat log**. Expand an event for the top three processes in each category. **Open log** opens the JSON Lines file.
+Settings take effect as you change them and are stored in `~/Library/Application Support/MacPulse/config.json`. Earlier configs retain any thresholds and intervals they specify. Events are stored in `heatlog.jsonl` and its rotation, and minute summaries go into `minutes/` in the same folder. Each recorded minute has peak temperatures, mean and peak watts, memory pressure, and top process names when activity was sampled. The minute store is capped at 24 MiB and the event log defaults to two 2 MB files.
 
-## Configuration
+## Reading the data
 
-**Reveal config** selects `~/Library/Application Support/MacPulse/config.json` in Finder. MacPulse creates it on first run. Edit it, then run `scripts/agent.sh restart`. Omitted keys use these defaults.
+- The hottest reading is the higher of macmon’s reported CPU and GPU average temperatures. Sensor availability and cadence depend on macmon and the chip. The panel shows whole-system watts when available. The power trigger uses the larger available macmon power reading. The split combines kernel CPU energy counters with each process's estimated share of GPU power. Everything else includes hardware, unavailable process counters, and activity below the displayed ranks.
+- Model discovery uses accessible arguments, mapped and open files, and local runtime endpoints. Permissions, unsupported runtimes, or weights loaded only in memory can hide a model. Model memory is resident memory and may include shared pages.
+- Replay marks the crossing, peak samples and cooldown when present. A process can exit between readings, and the snapshot nearest the peak may fall back to the crossing sample. The cause sentence is inferred from the recorded process activity.
+- Logs and CSVs can contain local process and model names. Review them before sharing. For an isolated run, open the bundle with `open -n build/MacPulse.app --args --data-directory /path/to/scratch`.
 
-| Key | Default | Meaning |
-| --- | ---: | --- |
-| `temperatureC` | 90 | Trigger when either CPU or GPU reaches this temperature. |
-| `powerW` | 30 | Trigger when either macmon system power or all power reaches this value. |
-| `thermalThreshold` | 2 | macOS state threshold (1 fair, 2 serious, 3 critical). |
-| `temperatureHysteresisC` | 5 | Drop below the temperature threshold minus this margin to clear a crossed temperature. |
-| `powerHysteresisW` | 4 | Drop below the power threshold minus this margin to clear crossed power. |
-| `cooldownSeconds` | 20 | Confirm all triggers remain clear before ending the event. A rebound into the hot range during cooldown keeps the event open. |
-| `sampleIntervalMS` | 4000 | macmon interval in milliseconds, from 1000 to 60000. |
-| `modelScanSeconds` | 45 | File and model scan interval with the menu closed, from 10 to 600 seconds. Opening the menu forces a scan. |
-| `snapshotSeconds` | 2 | Delta window at a heat crossing, from 0.5 to 10 seconds. Also the model update interval while the menu is open. |
-| `logBytes` | 2000000 | Maximum bytes per log file, from 500000 to 20000000. Older entries are available in `heatlog.jsonl.1`. |
+## License
 
-Starting thresholds leave room above ordinary idle and light interactive readings. A power crossing can capture sustained heavy work before the machine reaches serious thermal pressure. The temperature and thermal triggers also catch heat at lower power. See the measurements in [the proof report](proof/REPORT.md).
-
-The log stores the preceding five minutes of available readings and the top five processes by CPU, observed GPU share and estimated energy rate at each crossing. CPU percentages express fractions of one core, so a multithreaded process can exceed 100%. GPU share is a process’s fraction of observed GPU time over the window. Model memory is resident memory and may include shared pages. Energy uses the kernel’s per-process CPU-energy counters in nanojoules and is shown as unknown when those counters are unavailable or the process belongs to another user.
-
-## Known limits
-
-- Temperature, power, load and pressure have macmon’s sensor coverage and sampling granularity. Short spikes can fall between samples. On this M2 Pro, `sys_power` is available and used in the title and System section, with `all_power` as a fallback. The log uses the larger available power reading for its power trigger and peak.
-- Model detection relies on accessible argv, files and mapped regions. Argument matches are heuristic. Models visible only in memory, in another user’s process, or behind an unsupported runtime can be missing. An active GPU process with visible MLX or Metal libraries can appear with an unknown model.
-- MacPulse reads Ollama’s loaded model names at `127.0.0.1:11434` when it sees Ollama running. It can assign one reported model to one runner directly. With several runners, it uses blob manifests and prefers a reported name when tags share a blob. For an MLX server whose argv supplies no model, it uses the local `/v1/models` reply to help confirm the model. These requests time out on a background task. The memory column remains the runner’s resident memory.
-- A process that exits during a measurement can be absent from a ranking. GPU shares use readable GPU clients still present at the end of the window. macOS can restrict process counters or paths, and the per-process energy estimates need not add up to whole-system watts.
-- Model and process labels and PIDs stay on the Mac. The log can include process names. Review it before sharing. For diagnostics, launch the bundled executable with `--dump-menu /path/to/menu.txt` and send that instance `SIGUSR1` to write the current menu text. In that mode, `SIGUSR2` briefly opens the actual menu for a window capture. `--data-directory /path/to/scratch` keeps a diagnostic run’s config and logs together in a separate directory.
+MacPulse is source-available and free for noncommercial use under PolyForm Strict 1.0.0. The license prohibits redistribution, modified versions, and commercial use. Get MacPulse only from its GitHub repository. See [LICENSE.md](LICENSE.md).

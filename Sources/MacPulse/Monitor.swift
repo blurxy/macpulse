@@ -1,169 +1,387 @@
 import AppKit
 import Darwin
 import MacPulseCore
+import ServiceManagement
+import SwiftUI
+import UserNotifications
+import UniformTypeIdentifiers
 
 @MainActor
-final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
+    static let agentLabel = "app.macpulse.monitor"
+    static var agentFile: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(agentLabel).plist")
+    }
+
+    private let directory: URL
     private let configURL: URL
+    private let isolated: Bool
+    private let legacyAgent: Bool
     private let dumpURL: URL?
-    private let config: Configuration
-    private let log: HeatLog
+    private let dashboard: Dashboard
+    private let storage: HistoryStorage
+    private var minute = MinuteAccumulator()
+    private var latestPersistedEvent: Date?
+    private var lastPrunedDay: Date?
+    private var replayDay: Date?
+    private var triggerDay: Date?
+    private var todayLoadedAt: Int?
+    private var historyGeneration = 0
+    private var weeklyTimer: Timer?
+    private var pendingWeekly: Date?
+    private var pendingPeak = false
+    private var lastPeakCapture: Date?
+    private var activityTime: Date?
+    private var minuteStatus: String?
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let menu = NSMenu()
-    private let snapshotQueue = DispatchQueue(label: "MacPulse.heat", qos: .userInitiated)
+    private let pill = StatusPill()
+    private let popover = NSPopover()
+    private var windows: [Surface: NSWindow] = [:]
+    private let snapshotQueue = DispatchQueue(label: "MacPulse.activity", qos: .utility)
     private let scanner = ModelScanner()
+    private var configuration: Configuration
     private var tracker: HeatTracker
     private var history: [SystemSample] = []
     private var events: [HeatEvent] = []
     private var helpers: [DispatchSourceSignal] = []
-    private var slowTimer: Timer?
-    private var fastTimer: Timer?
+    private var discoveryTimer: Timer?
+    private var activityTimer: Timer?
     private var sensorTimer: Timer?
     private var thermalObserver: NSObjectProtocol?
     private var modelScanPending = false
-    private var modelScanQueued = false
-    private var dumpRequested = false
-    private var menuOpen = false
-    private var models: [ModelRow] = []
+    private var modelScanRequested = false
+    private var lastModels: [ModelRow] = []
+    private var latestLeaders: ProcessLeaders?
+    private var gpuShares: [pid_t: Double]?
+    private var activity: ActivitySnapshot?
+    private var activityPending = false
+    private var activityGeneration = 0
+    private var highFrequency = false
     private var lastSample: SystemSample?
     private var thermal = Thermal(ProcessInfo.processInfo.thermalState)
     private var macmonStatus: String? = "Starting macmon…"
     private var configStatus: String?
     private var logStatus: String?
     private var lockFD: Int32 = -1
-    /// Set when a signal, not the Quit item, ends the app. A non-zero exit tells launchd to restart it.
     private var signalExit: Int32?
-    private lazy var macmon = Macmon(interval: config.sampleIntervalMS, onReading: { [weak self] in
+    private var appearanceOverride: NSAppearance?
+    private var measuredPanelHeight: CGFloat?
+
+    private lazy var macmon = Macmon(interval: configuration.sampleIntervalMS, onReading: { [weak self] in
         self?.accept($0)
     }, onStatus: { [weak self] in
         self?.macmonStatus = $0
     })
 
-    init(directory: URL, dumpURL: URL?) {
+    private enum Surface: String { case settings, history, weekly }
+    private var interval: Int { highFrequency ? 1000 : configuration.sampleIntervalMS }
+    private var proofControl: URL? { isolated ? directory.appendingPathComponent(".proof-command") : nil }
+
+    init(directory: URL, isolated: Bool, dumpURL: URL?) {
+        self.directory = directory
+        self.isolated = isolated
+        self.dumpURL = dumpURL
+        let legacy = !isolated && FileManager.default.fileExists(atPath: Self.agentFile.path)
+        legacyAgent = legacy
         let configURL = directory.appendingPathComponent("config.json")
         self.configURL = configURL
-        self.dumpURL = dumpURL
+        var loaded: Configuration
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
-            config = try Configuration.load(from: configURL)
+            loaded = try Configuration.load(from: configURL)
         } catch {
-            config = Configuration()
-            configStatus = "Could not read or create config. Using defaults."
+            loaded = Configuration()
+            configStatus = "Could not read config. Using defaults."
         }
-        tracker = HeatTracker(config: config)
-        log = HeatLog(url: directory.appendingPathComponent("heatlog.jsonl"), limit: config.logBytes)
+        if loaded.launchAtLogin == nil {
+            loaded.launchAtLogin = legacy || (!isolated && [.enabled, .requiresApproval].contains(SMAppService.mainApp.status))
+        }
+        configuration = loaded
+        tracker = HeatTracker(config: loaded)
+        dashboard = Dashboard(configuration: loaded)
+        storage = HistoryStorage(directory: directory, eventByteLimit: loaded.logBytes)
         super.init()
         lockFD = open(directory.appendingPathComponent(".lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
+        guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else {
             NSApp.terminate(nil)
             return
         }
-        do {
-            events = try log.recent()
-        } catch {
-            logStatus = "Could not read the heat log."
+        do { events = try storage.recent().filter { $0.end >= retentionCutoff } }
+        catch { logStatus = "Could not read the heat log." }
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(togglePopover)
+            button.addSubview(pill)
+            pill.frame = button.bounds
+            pill.autoresizingMask = [.width, .height]
         }
-        menu.autoenablesItems = false
-        menu.delegate = self
-        item.menu = menu
-        item.button?.toolTip = "MacPulse"
+        popover.behavior = .transient
+        popover.animates = false
+        popover.delegate = self
+        let notifications = UNUserNotificationCenter.current()
+        notifications.delegate = self
+        notifications.setNotificationCategories([
+            .init(identifier: "heat", actions: [.init(identifier: "open", title: "Open Heat Log", options: [.foreground])],
+                  intentIdentifiers: []),
+            .init(identifier: "weekly", actions: [.init(identifier: "open", title: "Open Summary", options: [.foreground])],
+                  intentIdentifiers: [])
+        ])
+        pruneHistory()
+        scheduleWeekly()
+        updateLoginStatus()
         render()
         installSignals()
         macmon.start()
         scanModels(files: true)
-        slowTimer = timer(config.modelScanSeconds) { [weak self] in self?.scanModels() }
-        sensorTimer = timer(Double(config.sampleIntervalMS) / 1000) { [weak self] in
-            guard let self, self.freshReading == nil else { return }
-            self.receive(nil)
-        }
+        discoveryTimer = timer(configuration.modelScanSeconds) { [weak self] in self?.scanModels(files: true) }
+        resetSensorTimer()
         thermalObserver = NotificationCenter.default.addObserver(
             forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.receive(self.freshReading)
+                self.receive(nil)
             }
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        slowTimer?.invalidate()
-        fastTimer?.invalidate()
+        discoveryTimer?.invalidate()
+        activityTimer?.invalidate()
         sensorTimer?.invalidate()
+        weeklyTimer?.invalidate()
+        storage.flush(minute.current, event: tracker.activeID.flatMap { id in events.first { $0.id == id } })
         if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
         macmon.stop()
         if lockFD >= 0 { close(lockFD) }
         if let signalExit { exit(signalExit) }
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
-        menuOpen = true
-        render()
-        scanModels(files: true)
-        fastTimer = timer(config.snapshotSeconds) { [weak self] in self?.scanModels() }
+    @objc private func togglePopover() {
+        if popover.isShown { popover.performClose(nil) }
+        else { showPopover() }
     }
 
-    func menuDidClose(_ menu: NSMenu) {
-        menuOpen = false
-        fastTimer?.invalidate()
-        fastTimer = nil
+    private func showPopover() {
+        guard !popover.isShown, let button = item.button else { return }
+        popover.appearance = appearanceOverride
+        popover.contentViewController = NSHostingController(rootView: LivePanel(
+            dashboard: dashboard, openHistory: { [weak self] in self?.showHistory($0) },
+            openSettings: { [weak self] in self?.showSettings() },
+            quit: { NSApp.terminate(nil) }, resized: { [weak self] height in
+                DispatchQueue.main.async {
+                    guard let self, self.popover.isShown else { return }
+                    self.measuredPanelHeight = height
+                    self.resizePanel()
+                }
+            }
+        ))
+        popover.contentSize = NSSize(width: 380, height: panelHeight)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        updateCadence()
     }
 
-    @objc func quit() { NSApp.terminate(nil) }
-
-    @objc func revealConfig() {
-        NSWorkspace.shared.activateFileViewerSelecting([configURL])
+    func popoverDidClose(_ notification: Notification) {
+        popover.contentViewController = nil
+        measuredPanelHeight = nil
+        updateCadence()
     }
 
-    @objc func openLog() {
-        if !FileManager.default.fileExists(atPath: log.url.path) {
-            try? Data().write(to: log.url, options: .withoutOverwriting)
+    private func showSettings(_ tab: SettingsTab? = nil) {
+        if let tab { dashboard.settingsTab = tab }
+        updateLoginStatus()
+        showWindow(.settings, title: "MacPulse Settings", size: NSSize(width: 485, height: 446)) {
+            SettingsView(dashboard: dashboard, change: { [weak self] in self?.apply($0) },
+                         login: { [weak self] in self?.setLogin($0) },
+                         export: { [weak self] in self?.exportCSV() },
+                         openSummary: { [weak self] in self?.showWeekly() },
+                         loadTriggers: { [weak self] in self?.loadTriggerMinutes() })
         }
-        openLogFile(log.url)
     }
 
-    @objc func openArchive() { openLogFile(log.archive) }
+    private func showHistory(_ event: UUID? = nil) {
+        dashboard.replaySelection = event
+        showWindow(.history, title: "Heat log", size: NSSize(width: 735, height: 570)) {
+            HistoryView(dashboard: dashboard, openSummary: { [weak self] in self?.showWeekly() },
+                        loadDay: { [weak self] in self?.loadReplayDay($0) })
+        }
+    }
 
-    private func openLogFile(_ url: URL) {
-        // Ask Launch Services to open JSONL, then fall back to the built-in text editor.
-        if !NSWorkspace.shared.open(url) {
-            let editor = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
-            NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+    private func showWeekly() {
+        showWindow(.weekly, title: "Weekly heat calendar", size: NSSize(width: 710, height: 330)) {
+            WeeklyView(dashboard: dashboard, openEvent: { [weak self] in self?.showHistory($0) })
+        }
+    }
+
+    private func showWindow<Content: View>(_ surface: Surface, title: String, size: NSSize,
+                                           content: () -> Content) {
+        let window: NSWindow
+        if let existing = windows[surface] {
+            window = existing
+        } else {
+            window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+            window.title = title
+            window.contentViewController = NSHostingController(rootView: content())
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            window.setContentSize(size)
+            window.center()
+            windows[surface] = window
+        }
+        window.appearance = appearanceOverride
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        popover.performClose(nil)
+        updateCadence()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              let surface = windows.first(where: { $0.value === window })?.key else { return }
+        windows.removeValue(forKey: surface)
+        if surface == .history { replayDay = nil }
+        window.contentViewController = nil
+        updateCadence()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) { updateCadence() }
+    func windowDidDeminiaturize(_ notification: Notification) { updateCadence() }
+    func applicationDidHide(_ notification: Notification) { updateCadence() }
+    func applicationDidUnhide(_ notification: Notification) { updateCadence() }
+
+    private func updateCadence() {
+        let visible = popover.isShown || windows.values.contains { $0.isVisible && !$0.isMiniaturized }
+        if highFrequency != visible {
+            highFrequency = visible
+            macmon.setInterval(interval)
+            resetSensorTimer()
+            activityGeneration += 1
+            activityTimer?.invalidate()
+            activityTimer = nil
+            activity = nil
+            activityTime = nil
+            historyGeneration += 1
+            if visible {
+                dashboard.history.events = events
+                loadArchivedEvents()
+                loadToday()
+                sampleActivity()
+                scanModels(files: true)
+                activityTimer = timer(2) { [weak self] in self?.sampleActivity() }
+            } else {
+                latestLeaders = nil
+                gpuShares = nil
+                dashboard.live = LiveReadings()
+                dashboard.history = HistoryPresentation()
+                todayLoadedAt = nil
+                triggerDay = nil
+                replayDay = nil
+            }
+        }
+        render()
+    }
+
+    private func resetSensorTimer() {
+        sensorTimer?.invalidate()
+        sensorTimer = timer(Double(interval) / 1000) { [weak self] in
+            guard let self, self.freshReading == nil else { return }
+            self.receive(nil)
         }
     }
 
     private var freshReading: MacmonReading? {
         guard let lastSample,
-              Date().timeIntervalSince(lastSample.time) < Double(config.sampleIntervalMS) / 500 else { return nil }
+              Date().timeIntervalSince(lastSample.time) < Double(interval) / 500 + 1 else { return nil }
         return lastSample.reading
     }
 
     private func receive(_ reading: MacmonReading?) {
         thermal = Thermal(ProcessInfo.processInfo.thermalState)
         let sample = SystemSample(reading: reading, thermal: thermal)
-        history.append(sample)
-        let oldest = sample.time.addingTimeInterval(-300)
-        let discard = history.prefix { $0.time < oldest }.count
-        if discard > 0 { history.removeFirst(discard) }
+        if reading != nil || freshReading == nil {
+            history.append(sample)
+            let oldest = sample.time.addingTimeInterval(-300)
+            let discard = history.prefix { $0.time < oldest }.count
+            if discard > 0 { history.removeFirst(discard) }
+        }
 
-        if let change = tracker.observe(HeatValues(sample), at: sample.time, history: history) {
+        let values = HeatValues(reading == nil && freshReading != nil
+                                ? SystemSample(time: sample.time, reading: freshReading, thermal: thermal) : sample)
+        let names = activityNames(latestLeaders)
+        if reading != nil || values.thermal >= .serious {
+            if let completed = minute.accept(time: sample.time, values: values,
+                                             pressure: reading?.memory.pressurePercent,
+                                             pressureLevel: reading?.memory.pressureLevel, processes: names) {
+                storage.append(completed) { [weak self] error in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.minuteStatus = error == nil ? nil : "Could not save minute history."
+                        self.pruneHistory()
+                        self.loadToday()
+                        if let replayDay = self.replayDay, HeatWeek.calendar.isDateInToday(replayDay) {
+                            self.loadReplayDay(replayDay, force: true)
+                        }
+                        if self.windows[.settings]?.isVisible == true, self.dashboard.settingsTab == .triggers {
+                            self.loadTriggerMinutes(force: true)
+                        }
+                    }
+                }
+            }
+        }
+        if let change = tracker.observe(values, at: sample.time, history: leadIn(),
+                                        maximumGap: Double(interval) / 1000 * 2 + 1) {
             switch change {
-            case .started(let event):
-                save(event)
-                captureLeaders(for: event.id)
-            case .updated(let event):
+            case .started(var event):
+                event.triggers = RecordedTriggers(configuration)
+                let active = history.filter { $0.time >= event.start }.map(ReplayPoint.init)
+                event.peakSample = active.max { $1.isHigherLoad(than: $0) } ?? ReplayPoint(sample)
+                event.timeline = [ReplayPoint(sample)]
+                event.modelNames = lastModels.visible(using: configuration).names(using: configuration)
+                save(event, persist: true)
+                captureLeaders(for: event.id, at: event.peakSample?.time ?? sample.time, crossing: true)
+            case .updated(var event):
                 if let previous = events.first(where: { $0.id == event.id }) {
-                    var updated = event
-                    updated.leaders = previous.leaders
-                    save(updated)
+                    event.leaders = previous.leaders
+                    event.peakLeaders = previous.peakLeaders
+                    event.peakActivityTime = previous.peakActivityTime
+                    event.modelNames = previous.modelNames
+                    event.triggers = previous.triggers
+                    let point = ReplayPoint(sample)
+                    event.peakSample = previous.peakSample.flatMap { point.isHigherLoad(than: $0) ? nil : $0 } ?? point
+                    if let sum = event.peakActivityTime, let peak = event.peakSample, abs(peak.time.timeIntervalSince(sum)) > 5 {
+                        event.peakLeaders = nil
+                        event.peakActivityTime = nil
+                    }
+                    var timeline = previous.timeline ?? []
+                    if event.ended || point.time.timeIntervalSince(timeline.last?.time ?? .distantPast) >= 3.9 {
+                        if timeline.count >= 480 {
+                            timeline = timeline.enumerated().compactMap { $0.offset.isMultiple(of: 2) ? $0.element : nil }
+                        }
+                        timeline.append(point)
+                    }
+                    event.timeline = timeline
+                    let persist = event.ended || sample.time.timeIntervalSince(latestPersistedEvent ?? .distantPast) >= 15
+                    save(event, persist: persist)
+                    if !event.ended, let peak = event.peakSample, peak.time == point.time {
+                        captureLeaders(for: event.id, at: point.time, crossing: false)
+                    }
                 }
             }
         }
         render()
+    }
+
+    private func leadIn() -> [SystemSample] {
+        let stride = max(1, 4000 / interval)
+        return history.reversed().enumerated().compactMap {
+            $0.offset.isMultiple(of: stride) ? $0.element : nil
+        }.reversed()
     }
 
     private func accept(_ reading: MacmonReading) {
@@ -171,77 +389,434 @@ final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
         receive(reading)
     }
 
-    private func save(_ event: HeatEvent) {
-        if let index = events.firstIndex(where: { $0.id == event.id }) {
-            events[index] = event
-        } else {
+    private func save(_ event: HeatEvent, persist: Bool) {
+        if let index = events.firstIndex(where: { $0.id == event.id }) { events[index] = event }
+        else {
             events.insert(event, at: 0)
             if events.count > 10 { events.removeLast() }
         }
-        do {
-            try log.save(event)
-            logStatus = nil
-        } catch {
-            logStatus = "Could not write the heat log."
+        if highFrequency { mergeVisibleEvents([event]) }
+        guard persist else { return }
+        latestPersistedEvent = .now
+        storage.save(event) { [weak self] error in
+            DispatchQueue.main.async { self?.logStatus = error == nil ? nil : "Could not write the heat log." }
         }
     }
 
-    private func captureLeaders(for id: UUID) {
-        let window = config.snapshotSeconds
+    private func captureLeaders(for id: UUID, at peakTime: Date, crossing: Bool) {
+        if !crossing {
+            guard !pendingPeak, peakTime.timeIntervalSince(lastPeakCapture ?? .distantPast) >= 5 else { return }
+            if let leaders = latestLeaders, let time = activityTime, abs(peakTime.timeIntervalSince(time)) <= 2.2 {
+                recordLeaders(leaders, id: id, at: time, crossing: false)
+                lastPeakCapture = peakTime
+                return
+            }
+        }
+        pendingPeak = true
+        lastPeakCapture = .now
+        let window = configuration.snapshotSeconds
         snapshotQueue.async { [weak self] in
             let baseline = ActivitySnapshot()
             self?.snapshotQueue.asyncAfter(deadline: .now() + window) { [weak self] in
                 let leaders = ActivitySnapshot().leaders(since: baseline)
+                let middle = Date().addingTimeInterval(-leaders.windowSeconds / 2)
                 DispatchQueue.main.async {
-                    guard let self, var event = self.events.first(where: { $0.id == id }) else { return }
-                    event.leaders = leaders
-                    self.save(event)
-                    self.render()
+                    guard let self else { return }
+                    self.pendingPeak = false
+                    self.recordLeaders(leaders, id: id, at: middle, crossing: crossing)
+                    if let event = self.events.first(where: { $0.id == id }), let peak = event.peakSample,
+                       !event.ended, abs(peak.time.timeIntervalSince(middle)) > 3,
+                       abs(Date().timeIntervalSince(peak.time)) <= 5 {
+                        self.captureLeaders(for: id, at: peak.time, crossing: false)
+                    }
                 }
+            }
+        }
+    }
+
+    private func recordLeaders(_ leaders: ProcessLeaders, id: UUID, at time: Date, crossing: Bool) {
+        guard var event = events.first(where: { $0.id == id }) else { return }
+        let peak = event.peakSample?.time ?? event.start
+        let previousDistance = event.peakActivityTime.map { abs(peak.timeIntervalSince($0)) } ?? .infinity
+        let distance = abs(peak.timeIntervalSince(time))
+        if distance <= 5 && distance <= previousDistance {
+            event.peakLeaders = leaders
+            event.peakActivityTime = time
+        }
+        if crossing { event.leaders = leaders }
+        let models = lastModels.visible(using: configuration).names(using: configuration)
+        event.modelNames = (event.modelNames ?? [:]).merging(models) { existing, _ in existing }
+        minute.label(time: time, names: activityNames(leaders), watts: freshReading?.heatPower)
+        save(event, persist: true)
+        if crossing { sendHeatAlert(event) }
+        render()
+    }
+
+    private func activityNames(_ leaders: ProcessLeaders?) -> [String] {
+        guard let leaders else { return [] }
+        let models = lastModels.visible(using: configuration).names(using: configuration)
+        var seen: Set<String> = []
+        return Array((leaders.energy + leaders.cpu + leaders.gpu).compactMap {
+            let name = models[$0.pid] ?? $0.name
+            return seen.insert(name).inserted ? name : nil
+        }.prefix(3))
+    }
+
+    private func sampleActivity() {
+        guard highFrequency, !activityPending else { return }
+        activityPending = true
+        let generation = activityGeneration
+        let previous = activity
+        snapshotQueue.async { [weak self] in
+            let current = ActivitySnapshot()
+            let shares = previous.flatMap { current.gpuShares(since: $0) }
+            let leaders = previous.map { current.leaders(since: $0) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.activityPending = false
+                guard self.activityGeneration == generation, self.highFrequency else {
+                    if self.highFrequency { self.sampleActivity() }
+                    return
+                }
+                self.activity = current
+                self.latestLeaders = leaders
+                self.activityTime = Date().addingTimeInterval(-(leaders?.windowSeconds ?? 0) / 2)
+                self.gpuShares = shares
+                self.scanModels()
+                self.render()
             }
         }
     }
 
     private func scanModels(files: Bool = false) {
         if modelScanPending {
-            modelScanQueued = modelScanQueued || files
+            modelScanRequested = modelScanRequested || files
             return
         }
         modelScanPending = true
-        let interval = config.modelScanSeconds
+        let config = configuration
+        let shares = highFrequency ? gpuShares : nil
         Task(priority: .utility) { [weak self] in
             guard let self else { return }
-            self.models = await self.scanner.scan(files: files, every: interval)
+            self.lastModels = await self.scanner.scan(files: files, every: config.modelScanSeconds,
+                                                       gpuShares: shares, configuration: config)
             self.modelScanPending = false
             self.render()
-            if self.modelScanQueued {
-                self.modelScanQueued = false
+            if self.modelScanRequested {
+                self.modelScanRequested = false
                 self.scanModels(files: true)
-            } else if self.dumpRequested, let url = self.dumpURL {
-                self.dumpRequested = false
-                self.populateMenu()
-                do {
-                    try MenuDisplay.dump(self.menu).write(to: url, atomically: true, encoding: .utf8)
-                } catch {
-                    fputs("Could not write the menu dump.\n", stderr)
+            }
+        }
+    }
+
+    private func render() {
+        let visibleModels = lastModels.visible(using: configuration)
+        let active = tracker.activeID.flatMap { id in events.first { $0.id == id } }
+        let reading = freshReading
+        let pillReadings = PillReadings(reading: reading, history: history, count: visibleModels.count,
+                                       config: configuration, hot: active != nil)
+        let width = pill.update(pillReadings, open: popover.isShown)
+        if item.length != width { item.length = width }
+        item.button?.setAccessibilityLabel(pillReadings.accessibilityText)
+        if highFrequency {
+            dashboard.live = LiveReadings(sample: SystemSample(time: lastSample?.time ?? .now, reading: reading,
+                                                              thermal: thermal),
+                                          history: history, models: lastModels, leaders: latestLeaders,
+                                          activeEvent: active, status: [macmonStatus, configStatus, logStatus, minuteStatus].compactMap { $0 })
+        }
+    }
+
+    private func apply(_ next: Configuration) {
+        guard next != configuration else { return }
+        var next = next
+        if configuration.weeklySummary != next.weeklySummary, next.weeklySummary {
+            next.lastWeeklySummary = .now
+        }
+        do {
+            try next.save(to: configURL)
+            configStatus = nil
+            dashboard.configurationError = nil
+        } catch {
+            configStatus = "Could not save settings."
+            dashboard.configurationError = configStatus
+            render()
+            return
+        }
+        let previous = configuration
+        configuration = next
+        dashboard.configuration = next
+        tracker.apply(next)
+        if previous.sampleIntervalMS != next.sampleIntervalMS, !highFrequency {
+            macmon.setInterval(interval)
+            resetSensorTimer()
+        }
+        if previous.watchMLX != next.watchMLX || previous.watchWhisper != next.watchWhisper ||
+            previous.watchOllama != next.watchOllama {
+            scanModels(files: true)
+        }
+        if previous.alert != next.alert, next.alert == .notificationAndRed { requestNotifications() }
+        if previous.retentionDays != next.retentionDays {
+            pruneHistory(force: true)
+            loadArchivedEvents()
+        }
+        if previous.weeklySummary != next.weeklySummary {
+            if next.weeklySummary { requestNotifications() }
+            scheduleWeekly()
+        }
+        render()
+    }
+
+    private func setLogin(_ enabled: Bool) {
+        let previous = configuration.launchAtLogin ?? false
+        guard previous != enabled else { return }
+        if !isolated && !legacyAgent {
+            do {
+                if enabled { try SMAppService.mainApp.register() }
+                else { try SMAppService.mainApp.unregister() }
+            } catch {
+                dashboard.loginStatus = "macOS could not change the login item. Check System Settings → Login Items."
+                return
+            }
+        }
+        var next = configuration
+        next.launchAtLogin = enabled
+        apply(next)
+        if configuration.launchAtLogin != enabled, !isolated && !legacyAgent {
+            if previous { try? SMAppService.mainApp.register() }
+            else { try? SMAppService.mainApp.unregister() }
+        }
+        updateLoginStatus()
+    }
+
+    private func updateLoginStatus() {
+        if isolated {
+            dashboard.loginStatus = "Isolated run · system login items are untouched"
+        } else if legacyAgent {
+            dashboard.loginStatus = "Managed by the MacPulse LaunchAgent"
+        } else {
+            dashboard.loginStatus = SMAppService.mainApp.status == .requiresApproval
+                ? "Allow MacPulse in System Settings → Login Items" : nil
+        }
+    }
+
+    private func requestNotifications() {
+        guard !isolated else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func sendHeatAlert(_ event: HeatEvent) {
+        guard configuration.alert == .notificationAndRed else { return }
+        let headline = Attribution.cause(hot: true, hasReading: true, leaders: event.leaders,
+                                         names: event.modelNames ?? [:],
+                                         gpuBusy: (event.peakSample?.gpuLoad ?? 0) >= 0.20, past: true)
+        let unit = configuration.temperatureUnit
+        let maximum = [event.peak.cpuC, event.peak.gpuC].compactMap { $0 }.max()
+        let message = "\(headline) \(unit.display(maximum)) · \(number(event.peak.powerW, suffix: " W"))"
+        notify(title: "MacPulse · Heat detected", body: message, id: event.id.uuidString, category: "heat")
+    }
+
+    private func notify(title: String, body: String, id: String, category: String) {
+        let center = UNUserNotificationCenter.current()
+        Task { @MainActor in
+            let settings = await center.notificationSettings()
+            var allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            if settings.authorizationStatus == .notDetermined, !isolated {
+                allowed = (try? await center.requestAuthorization(options: [.alert, .sound])) == true
+            }
+            recordProof("notification \(settings.authorizationStatus.rawValue) alert \(settings.alertSetting.rawValue)")
+            guard allowed else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.categoryIdentifier = category
+            do { try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) }
+            catch { recordProof("notification delivery failed") }
+        }
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
+        let id = UUID(uuidString: response.notification.request.identifier)
+        let weekly = response.notification.request.content.categoryIdentifier == "weekly"
+        if response.actionIdentifier != UNNotificationDismissActionIdentifier {
+            Task { @MainActor in
+                if weekly { self.showWeekly() }
+                else { self.showHistory(id) }
+            }
+        }
+        completionHandler()
+    }
+
+    private var panelHeight: CGFloat {
+        let available = (item.button?.window?.screen?.visibleFrame.height ?? 720) - 44
+        return min(measuredPanelHeight.map(ceil) ?? 590, max(260, available))
+    }
+
+    private func resizePanel() {
+        let height = panelHeight
+        if abs(popover.contentSize.height - height) > 1 {
+            popover.contentSize = NSSize(width: 380, height: height)
+        }
+    }
+
+    private var retentionCutoff: Date {
+        HeatWeek.calendar.date(byAdding: .day, value: -configuration.retentionDays, to: .now) ?? .now
+    }
+
+    private func pruneHistory(force: Bool = false) {
+        let day = HeatWeek.calendar.startOfDay(for: .now)
+        guard force || lastPrunedDay != day else { return }
+        lastPrunedDay = day
+        let cutoff = retentionCutoff
+        events.removeAll { $0.end < cutoff && $0.id != tracker.activeID }
+        if highFrequency { dashboard.history.events.removeAll { $0.end < cutoff } }
+        storage.prune(before: cutoff) { [weak self] error in
+            DispatchQueue.main.async {
+                if error != nil {
+                    self?.lastPrunedDay = nil
+                    self?.minuteStatus = "Could not prune history."
                 }
             }
         }
     }
 
-    private func populateMenu() {
-        let desired = NSMenu()
-        MenuDisplay.rows(into: desired, target: self, models: models, scanning: modelScanPending,
-                         reading: freshReading, thermal: thermal, events: events,
-                         status: [macmonStatus, configStatus, logStatus].compactMap { $0 },
-                         hasArchive: FileManager.default.fileExists(atPath: log.archive.path))
-        MenuDisplay.update(menu, using: desired)
+    private func mergeVisibleEvents(_ source: [HeatEvent]) {
+        var items = Dictionary(uniqueKeysWithValues: dashboard.history.events.map { ($0.id, $0) })
+        for event in source { items[event.id] = event }
+        dashboard.history.events = items.values.sorted { $0.start > $1.start }
     }
 
-    private func render() {
-        let title = MenuDisplay.title(freshReading, models: models.count, thermal: thermal)
-        if item.button?.attributedTitle != title { item.button?.attributedTitle = title }
-        if menuOpen || menu.items.isEmpty { populateMenu() }
+    private func loadArchivedEvents() {
+        let generation = historyGeneration
+        storage.loadEvents { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.highFrequency, self.historyGeneration == generation else { return }
+                switch result {
+                case .success(let (archived, size)):
+                    let byID = Dictionary(uniqueKeysWithValues: self.events.map { ($0.id, $0) })
+                    self.mergeVisibleEvents(archived.filter { $0.end >= self.retentionCutoff && byID[$0.id] == nil })
+                    self.dashboard.history.logBytes = size
+                case .failure:
+                    self.logStatus = "Could not read the heat log."
+                }
+            }
+        }
+    }
+
+    private func loadToday() {
+        guard highFrequency, let day = HeatWeek.calendar.dateInterval(of: .day, for: .now) else { return }
+        let now = MinuteSummary.index(.now)
+        guard todayLoadedAt != now else { return }
+        todayLoadedAt = now
+        readMinutes(day) { [weak self] rows in self?.dashboard.history.todayMinutes = rows }
+    }
+
+    private func loadReplayDay(_ time: Date, force: Bool = false) {
+        guard let day = HeatWeek.calendar.dateInterval(of: .day, for: time),
+              force || replayDay != day.start else { return }
+        replayDay = day.start
+        readMinutes(day) { [weak self] rows in
+            guard let self, self.replayDay == day.start else { return }
+            self.dashboard.history.replayMinutes = rows
+        }
+    }
+
+    private func loadTriggerMinutes(force: Bool = false) {
+        let calendar = HeatWeek.calendar
+        let now = Date()
+        let day = calendar.startOfDay(for: now)
+        guard force || triggerDay != day,
+              let start = calendar.date(byAdding: .day, value: -7, to: now) else { return }
+        triggerDay = day
+        readMinutes(DateInterval(start: start, end: now)) { [weak self] rows in
+            self?.dashboard.history.triggerMinutes = rows
+        }
+    }
+
+    private func readMinutes(_ interval: DateInterval, receive: @escaping ([MinuteSummary]) -> Void) {
+        let generation = historyGeneration
+        storage.loadMinutes(in: interval) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.highFrequency, self.historyGeneration == generation else { return }
+                switch result {
+                case .success(var rows):
+                    if let current = self.minute.current, interval.contains(current.time),
+                       rows.last?.id != current.id { rows.append(current) }
+                    receive(rows)
+                case .failure: self.minuteStatus = "Could not read minute history."
+                }
+            }
+        }
+    }
+
+    private func exportCSV() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = "MacPulse Heat Log.csv"
+        guard let window = windows[.settings] else { return }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let self, let url = panel.url else { return }
+            let unit = self.configuration.temperatureUnit
+            let cutoff = self.retentionCutoff
+            let current = Dictionary(uniqueKeysWithValues: self.events.map { ($0.id, $0) })
+            self.storage.loadEvents { result in
+                do {
+                    var rows = Dictionary(uniqueKeysWithValues: try result.get().0.map { ($0.id, $0) })
+                    rows.merge(current) { _, latest in latest }
+                    try HeatCSV.encode(rows.values.filter { $0.end >= cutoff }, unit: unit).write(to: url, atomically: true, encoding: .utf8)
+                } catch {
+                    DispatchQueue.main.async { self.dashboard.configurationError = "Could not export the heat log." }
+                }
+            }
+        }
+    }
+
+    private func scheduleWeekly() {
+        weeklyTimer?.invalidate()
+        weeklyTimer = nil
+        guard configuration.weeklySummary else { return }
+        let now = Date()
+        let calendar = HeatWeek.calendar
+        guard let next = HeatWeek.nextDelivery(after: now, calendar: calendar),
+              let due = calendar.date(byAdding: .day, value: -7, to: next) else { return }
+        if let last = configuration.lastWeeklySummary, last < due { deliverWeekly(due) }
+        if configuration.lastWeeklySummary == nil {
+            var nextConfig = configuration
+            nextConfig.lastWeeklySummary = now
+            apply(nextConfig)
+        }
+        let timer = Timer(fire: next, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scheduleWeekly() }
+        }
+        timer.tolerance = 15
+        RunLoop.main.add(timer, forMode: .common)
+        weeklyTimer = timer
+    }
+
+    private func deliverWeekly(_ due: Date) {
+        guard pendingWeekly != due,
+              let day = HeatWeek.calendar.dateInterval(of: .weekOfYear, for: due)?.start else { return }
+        pendingWeekly = due
+        storage.loadEvents { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.pendingWeekly = nil
+                guard self.configuration.weeklySummary, case .success(let (events, _)) = result else { return }
+                let week = HeatWeek(containing: day.addingTimeInterval(-1), events: events)
+                var config = self.configuration
+                config.lastWeeklySummary = due
+                self.apply(config)
+                let body = "Hot for \(duration(week.totalSeconds)) across \(week.events.count) events." +
+                    (week.leaders.first.map { " Top process · \($0.name)." } ?? "")
+                self.notify(title: "MacPulse · Weekly summary", body: body, id: "weekly-\(Int(due.timeIntervalSince1970))",
+                            category: "weekly")
+            }
+        }
     }
 
     private func timer(_ interval: TimeInterval, _ action: @escaping () -> Void) -> Timer {
@@ -251,34 +826,101 @@ final class Monitor: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return timer
     }
 
-    private func showProofMenu() {
-        guard !menuOpen else { return }
-        let dismiss = Timer(timeInterval: 4, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.menu.cancelTracking() }
-        }
-        RunLoop.main.add(dismiss, forMode: .eventTracking)
-        item.button?.performClick(nil)
-        dismiss.invalidate()
-    }
-
     private func installSignals() {
-        let signals = dumpURL == nil ? [SIGTERM, SIGINT] : [SIGTERM, SIGINT, SIGUSR1, SIGUSR2]
+        var signals = [SIGTERM, SIGINT]
+        if dumpURL != nil || proofControl.map({ FileManager.default.fileExists(atPath: $0.path) }) == true {
+            signals += [SIGUSR1, SIGUSR2]
+        }
         for code in signals {
             signal(code, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: code, queue: .main)
             source.setEventHandler { [weak self] in
-                if code == SIGUSR1 {
-                    self?.dumpRequested = true
-                    self?.scanModels(files: true)
-                } else if code == SIGUSR2 {
-                    self?.showProofMenu()
-                } else {
-                    self?.signalExit = 128 + code
+                guard let self else { return }
+                switch code {
+                case SIGUSR1: self.runProofCommand()
+                case SIGUSR2: self.togglePopover()
+                default:
+                    self.signalExit = 128 + code
                     NSApp.terminate(nil)
                 }
             }
             source.resume()
             helpers.append(source)
         }
+    }
+
+    private func runProofCommand() {
+        if let url = proofControl, let raw = try? String(contentsOf: url, encoding: .utf8) {
+            let parts = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+            switch parts.first {
+            case "dark": appearanceOverride = NSAppearance(named: .darkAqua)
+            case "light": appearanceOverride = NSAppearance(named: .aqua)
+            case "system": appearanceOverride = nil
+            case "panel": showPopover()
+            case "settings":
+                showSettings(SettingsTab.allCases.first(where: { $0.icon == parts.last }))
+            case "history": showHistory(parts.dropFirst().first.flatMap(UUID.init(uuidString:)))
+            case "weekly": showWeekly()
+            case "capture":
+                if parts.count == 2 { captureProofView(parts[1]) }
+            case "close":
+                popover.performClose(nil)
+                Array(windows.values).forEach { $0.close() }
+            default: break
+            }
+        }
+        for window in windows.values { window.appearance = appearanceOverride }
+        popover.appearance = appearanceOverride
+        let result = PillReadings(reading: freshReading, history: history,
+                                  count: lastModels.visible(using: configuration).count,
+                                  config: configuration, hot: tracker.activeID != nil)
+        let popNumber = popover.contentViewController?.view.window?.windowNumber ?? 0
+        let windowInfo = windows.map { "\($0.key.rawValue) \($0.value.windowNumber)" }.sorted().joined(separator: "\n")
+        let pillInfo: String
+        if let button = item.button, let window = button.window {
+            let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+            let top = NSScreen.screens.first?.frame.maxY ?? 0
+            pillInfo = "pill \(Int(rect.minX)),\(Int(top - rect.maxY)),\(Int(ceil(rect.width))),\(Int(ceil(rect.height)))"
+        } else {
+            pillInfo = "pill unavailable"
+        }
+        let modelInfo = lastModels.visible(using: configuration).map {
+            "\(configuration.modelName($0.model)) · \($0.runtime.rawValue) · GPU \(number($0.gpuShare, suffix: "%"))"
+        }.joined(separator: "\n")
+        let dump = "\(result.accessibilityText)\ninterval \(interval)\npopover \(popNumber)\n\(pillInfo)\n\(windowInfo)\n\(modelInfo)\n"
+        if let dumpURL { try? dump.write(to: dumpURL, atomically: true, encoding: .utf8) }
+        if proofControl != nil { try? dump.write(to: directory.appendingPathComponent(".proof-state"), atomically: true, encoding: .utf8) }
+    }
+
+    /// Capture this instance’s actual view hierarchy without access to any other windows.
+    private func captureProofView(_ name: String) {
+        let view: NSView?
+        switch name {
+        case "pill": view = pill
+        case "popover":
+            view = popover.contentViewController?.view.window?.contentView
+        default:
+            view = Surface(rawValue: name).flatMap { windows[$0]?.contentView?.superview }
+        }
+        guard let view, let window = view.window, window.isVisible,
+              view.bounds.width > 0, view.bounds.height > 0 else { return }
+        view.layoutSubtreeIfNeeded()
+        let bounds = view.bounds
+        let scale = window.backingScaleFactor
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(ceil(bounds.width * scale)),
+            pixelsHigh: Int(ceil(bounds.height * scale)), bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0
+        ) else { return }
+        bitmap.size = bounds.size
+        view.cacheDisplay(in: bounds, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { return }
+        try? png.write(to: directory.appendingPathComponent(".proof-capture.png"), options: .atomic)
+    }
+
+    private func recordProof(_ message: String) {
+        guard let url = proofControl, FileManager.default.fileExists(atPath: url.path) else { return }
+        try? message.write(to: directory.appendingPathComponent(".proof-notification"), atomically: true, encoding: .utf8)
     }
 }
