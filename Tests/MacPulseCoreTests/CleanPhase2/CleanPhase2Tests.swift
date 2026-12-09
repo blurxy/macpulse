@@ -245,10 +245,16 @@ final class CleanPhase2Tests: XCTestCase {
     }
 
     private func scratch() throws -> URL {
-        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-            .appendingPathComponent("CleanFixture-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-        return root
+        // The system temp folder sits under the /var -> /private/var alias, and
+        // standardizedFileURL strips /private, which the no-symlink guard rejects.
+        // Use a fixture root inside the package's .build folder instead (no aliases).
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(".build/clean-fixtures", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let fixture = root.appendingPathComponent("CleanFixture-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
+        return fixture
     }
 
     private func process(pid: Int32 = 42, start: UInt64 = 9, owner: UInt32 = 501, excluded: Bool = false) -> CleanProcessRecord {
