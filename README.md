@@ -21,7 +21,7 @@ scripts/bundle.sh
 open build/MacPulse.app
 ```
 
-The script builds a release bundle and signs it ad hoc. **Settings → General → Launch at login** registers the app with macOS. macOS may ask you to allow MacPulse in System Settings → General → Login Items. On releases with menu bar visibility controls, allow MacPulse in System Settings → Menu Bar if the pill is hidden.
+The script builds a release bundle and signs it with the MacPulse Local Signing identity in your login keychain. **Settings → General → Launch at login** registers the app with macOS. macOS may ask you to allow MacPulse in System Settings → General → Login Items. On releases with menu bar visibility controls, allow MacPulse in System Settings → Menu Bar if the pill is hidden.
 
 For crash recovery, you can opt into the legacy LaunchAgent with `scripts/agent.sh install`. It starts MacPulse at login and restarts it after unsuccessful exits. The Settings login preference applies to agent-managed starts as well. **Quit** exits cleanly. Use `scripts/agent.sh start` after Quit when agent login is enabled, `scripts/agent.sh restart` after rebuilding, and `scripts/agent.sh uninstall` to remove the agent. Launch the bundle with `open` or Finder for a manual start. The agent runs its own copy at `~/Applications/MacPulse.app`, because macOS refuses notification permission to bundles in temporary or unusual locations. If heat or disk notifications never appear, check System Settings → Notifications → MacPulse.
 
@@ -107,7 +107,7 @@ MacPulse grants and releases local holds as usual. For a reachable target, the a
 
 ## Settings and history
 
-**Clean** opens from the menu bar panel or the disk warning's **Free space** action. A scan maps the home volume by category (AI models, developer files, app leftovers and system data) and explains each item it finds. Only items that pass a rule can be selected: a complete Hugging Face Hub download that no process has open, or a rotated app log at least 30 days old from a closed app. Everything else stays marked Keep, along with the reason. Rows start unticked. **Move to Trash** sends the selected items to the Trash, and **Undo** puts them back, so nothing is deleted until you empty the Trash in Finder. MacPulse never touches Documents, Desktop, Photos, Mail, iCloud Drive or files tracked by git. **Advanced tools** in Clean adds a security review (XProtect status, startup items and signing), memory pressure with the heaviest processes, browser privacy, app update checks, two reversible Finder and Dock settings, and diagnostics.
+**Clean** opens from the menu bar panel or the disk warning's **Free space** action. A scan maps storage and measures reviewed caches, simulator devices and model downloads. With Full Disk Access the map also covers the Data volume and Trash. **Large files** lists the largest measured files and folders over 500 MB with last opened dates when available. Rows start unticked, and protected locations stay view-only. **Move to Trash** keeps eligible items restorable. Native tool commands and **Empty Trash** have separate confirmations for permanent removal. **Advanced tools** in Clean adds a security review (XProtect status, startup items and signing), memory pressure with the heaviest processes, browser privacy, app update checks, two reversible Finder and Dock settings, and diagnostics.
 
 - **General** sets the menu bar fields, °C or °F, the closed interval (2, 4, or 8 seconds), the login item, and the heat alert style. System sensors refresh about once a second while a panel or window is visible. Process activity refreshes about every two seconds. With every window closed, the app uses the chosen interval, checks for local models on a slower discovery timer, and takes activity snapshots around heat events.
 - **Heat triggers** starts at 85°C, 40 W, or macOS reporting Serious. The optional minimum duration applies to temperature and power. A macOS thermal trigger can start an event immediately. The seven-day histograms and approximate event count use recorded minute maxima. Short spikes, timing within a minute, or missing readings can change that estimate.
@@ -128,3 +128,11 @@ Settings take effect as you change them and are stored in `~/Library/Application
 MacPulse is source-available and free for noncommercial use under PolyForm Strict 1.0.0. The license prohibits redistribution, modified versions, and commercial use. Get MacPulse only from its GitHub repository. See [LICENSE.md](LICENSE.md).
 
 [Third-party licenses and notices](THIRD_PARTY_NOTICES.md) cover the MCP executable's dependencies.
+
+### Full Disk Access for Clean
+
+`scripts/bundle.sh` creates or reuses the MacPulse Local Signing identity in your login keychain. Keep this certificate and its private key to keep the same signing identity across rebuilds.
+
+If signing stops because the login keychain is locked, unlock it in Keychain Access and run the bundle command again. If macOS requires trust or key access, review the MacPulse Local Signing certificate and its private key in Keychain Access before retrying.
+
+After installing the signed app, open Clean and choose **Open System Settings**, then enable MacPulse in **Privacy & Security → Full Disk Access**. Reopen MacPulse and scan again to measure Trash and the Data volume. Empty Trash applies to your home Trash and requires its own permanent-delete confirmation.
