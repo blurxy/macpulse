@@ -23,7 +23,7 @@ open build/MacPulse.app
 
 The script builds a release bundle and signs it ad hoc. **Settings → General → Launch at login** registers the app with macOS. macOS may ask you to allow MacPulse in System Settings → General → Login Items. On releases with menu bar visibility controls, allow MacPulse in System Settings → Menu Bar if the pill is hidden.
 
-For crash recovery, you can opt into the legacy LaunchAgent with `scripts/agent.sh install`. It starts MacPulse at login and restarts it after unsuccessful exits. The Settings login preference applies to agent-managed starts as well. **Quit** exits cleanly. Use `scripts/agent.sh start` after Quit when agent login is enabled, `scripts/agent.sh restart` after rebuilding, and `scripts/agent.sh uninstall` to remove the agent. Launch the bundle with `open` or Finder for a manual start.
+For crash recovery, you can opt into the legacy LaunchAgent with `scripts/agent.sh install`. It starts MacPulse at login and restarts it after unsuccessful exits. The Settings login preference applies to agent-managed starts as well. **Quit** exits cleanly. Use `scripts/agent.sh start` after Quit when agent login is enabled, `scripts/agent.sh restart` after rebuilding, and `scripts/agent.sh uninstall` to remove the agent. Launch the bundle with `open` or Finder for a manual start. The agent runs its own copy at `~/Applications/MacPulse.app`, because macOS refuses notification permission to bundles in temporary or unusual locations. If heat or disk notifications never appear, check System Settings → Notifications → MacPulse.
 
 ## Use with agents
 
