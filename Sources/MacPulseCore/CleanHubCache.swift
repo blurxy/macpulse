@@ -211,3 +211,93 @@ enum CleanHubCache {
         return try parent.makeDirectory(name)
     }
 }
+
+extension CleanHubCache {
+    static let rootPath = [".cache", "huggingface", "hub"]
+    static let orphanSidecars = [".lock", ".refs"]
+    private static let repositoryKinds = ["models", "datasets", "spaces"]
+
+    /// The only permitted payloads are regular hash files in the private or sharded store.
+    /// A same-directory sidecar uses the same shape and is reviewed with its payload.
+    static func orphanBlob(at location: CleanLocation) -> CleanLocation? {
+        let path = location.components
+        guard path.count == 6, path.starts(with: rootPath) else { return nil }
+        let suffix = orphanSidecars.first { location.name.hasSuffix($0) }
+        let hash = String(location.name.dropLast(suffix?.count ?? 0))
+        let repo = path[3].components(separatedBy: "--")
+        let privateBlob = (2...3).contains(repo.count) && repositoryKinds.contains(repo[0]) &&
+            repo.dropFirst().allSatisfy { CleanRuleID.validID($0) && !$0.hasPrefix(".") } &&
+            path[4] == "blobs" && CleanPolicy.validHubHash(hash)
+        let sharedBlob = path[3] == "blobs" && sharedTarget(path[4] + "/" + hash) != nil
+        guard privateBlob || sharedBlob else { return nil }
+        return .init(root: location.root, Array(path.dropLast()) + [hash])
+    }
+
+    struct OrphanInventory {
+        var referenced = Set<CleanInode>()
+        var files: [String: CleanPathIdentity] = [:]
+        var blobs: [CleanLocation] = []
+
+        func group(for blob: CleanLocation) -> [CleanLocation] {
+            let parent = CleanLocation(root: blob.root, Array(blob.components.dropLast()))
+            let sidecars = CleanHubCache.orphanSidecars.map { parent.child(blob.name + $0) }
+                .filter { files[$0.url.path] != nil }
+            return sidecars + [blob]
+        }
+
+        func hasIncompleteDownload(for blob: CleanLocation) -> Bool {
+            files[blob.url.path + ".incomplete"] != nil
+        }
+    }
+
+    static func orphanInventory(root: CleanLocation, device: Int32, deadline: TimeInterval) throws -> OrphanInventory {
+        let parent = try root.parent(device: device, exact: true)
+        let hub = try parent.directory(root.name)
+        var inventory = OrphanInventory()
+        var visited = 0
+
+        func walk(_ directory: CleanDirectory, _ location: CleanLocation, inSnapshots: Bool) throws {
+            let start = try directory.identity()
+            guard start.inode.device == device, !start.isDataless,
+                  location.components.count <= rootPath.count + 48 else { throw CleanFailure.incomplete }
+            let entries = try directory.entries()
+            while let name = try entries.next() {
+                try Task.checkCancellation()
+                visited += 1
+                guard visited <= 60_000, ProcessInfo.processInfo.systemUptime < deadline else { throw CleanFailure.incomplete }
+                let child = location.child(name)
+                let info = try directory.identity(name)
+                guard info.inode.device == device, !info.isDataless else { throw CleanFailure.incomplete }
+                let isRepository = location.components.count == rootPath.count &&
+                    repositoryKinds.contains { name.hasPrefix($0 + "--") }
+                let isSnapshotRoot = location.components.count == rootPath.count + 1 && name == "snapshots"
+                if isRepository || isSnapshotRoot {
+                    guard info.isDirectory else { throw CleanFailure.incomplete }
+                }
+                if info.isDirectory {
+                    let folder = try directory.directory(name)
+                    guard try folder.identity() == info else { throw CleanFailure.changed }
+                    try walk(folder, child, inSnapshots: inSnapshots || isSnapshotRoot)
+                    guard try directory.identity(name) == info else { throw CleanFailure.changed }
+                } else if inSnapshots && info.isLink {
+                    // Match the final inode even through repo blob symlinks, across
+                    // repositories, or via a different spelling of the same path.
+                    let target = try directory.identity(name, followingLink: true)
+                    guard target.isFile, !target.isDataless, try directory.identity(name) == info
+                    else { throw CleanFailure.incomplete }
+                    inventory.referenced.insert(target.inode)
+                } else if let blob = orphanBlob(at: child) {
+                    inventory.files[child.url.path] = info
+                    if child == blob && info.isFile { inventory.blobs.append(blob) }
+                } else if name.hasSuffix(".incomplete"), let blob = orphanBlob(at: location.child(String(name.dropLast(11)))),
+                          blob.name + ".incomplete" == name {
+                    inventory.files[child.url.path] = info
+                }
+            }
+            guard try directory.identity() == start else { throw CleanFailure.changed }
+        }
+
+        try walk(hub, root, inSnapshots: false)
+        return inventory
+    }
+}

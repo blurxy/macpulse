@@ -24,7 +24,7 @@ final class CleanStorageReview {
         var identity: CleanPathIdentity? = nil
     }
 
-    enum Scope { case inventory, catalog, simulators, trash }
+    enum Scope { case inventory, catalog, worktreeBuilds, simulators, trash }
 
     final class Hardlinks {
         private var seen = Set<CleanInode>()
@@ -76,7 +76,7 @@ final class CleanStorageReview {
         self.collectLarge = collectLarge
         self.largeThreshold = largeThreshold
         self.hardlinks = hardlinks
-        if scope == .catalog {
+        if scope == .catalog || scope == .worktreeBuilds {
             guard !CleanBoundary.protected(root, home: self.home) else { throw CleanFailure.forbidden }
         }
         let directory = try CleanDirectory.open(root)
@@ -108,7 +108,10 @@ final class CleanStorageReview {
             }
             entries += 1
             let name = entry.name
-            if scope == .catalog || scope == .inventory {
+            if scope == .worktreeBuilds && stack.count <= 3 {
+                guard entry.isDirectory, stack.count < 3 || CleanWorktreeBuilds.buildNames.contains(name) else { continue }
+            }
+            if scope == .catalog || scope == .inventory || scope == .worktreeBuilds {
                 if CleanBoundary.protectedChild(name, in: frame.path, homeLibrary: homeLibrary) { continue }
             }
             if entry.mountPoint || entry.isDataless { continue }
@@ -120,7 +123,7 @@ final class CleanStorageReview {
             if entry.isDirectory {
                 let url = frame.url.appendingPathComponent(name)
                 guard !omitted.contains(url.path) else { continue }
-                if (scope == .inventory || scope == .catalog) && Self.package(name) {
+                if (scope == .inventory || scope == .catalog || scope == .worktreeBuilds) && Self.package(name) {
                     add(entry.size)
                     continue
                 }

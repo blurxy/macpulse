@@ -25,7 +25,7 @@ MainActor.assumeIsolated {
         Task { @MainActor in
             do {
                 if arguments.contains("--render-clean-v2") {
-                    try await CleanProof.renderV2(in: destination, data: data)
+                    try await CleanProof.renderV2(in: destination, data: data, fixtureHome: option("--fixture-home"))
                 } else {
                     try await CleanProof.renderLive(in: destination, data: data)
                 }

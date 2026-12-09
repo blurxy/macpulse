@@ -93,9 +93,14 @@ struct CleanCatalog: Sendable {
                 continue
             }
             switch root.components.joined(separator: "/") {
-            case ".ollama/models", ".cache/huggingface/hub", ".lmstudio/models":
+            case ".cache/huggingface/hub":
+                review += ModelCacheReview(catalog: self).rows(root: root, map: row, state: context, deadline: deadline)
+                review += CleanHubOrphans(catalog: self).rows(root: root, map: row, state: context, deadline: deadline)
+            case ".ollama/models", ".lmstudio/models":
                 review += ModelCacheReview(catalog: self).rows(root: root, map: row, state: context, deadline: deadline)
             case ".cache/huggingface/hub/blobs": break
+            case ".t3/worktrees":
+                review += CleanWorktreeBuilds(catalog: self).rows(root: root, map: row, deadline: deadline)
             case "Library/Caches":
                 let leaves = cacheRows(root: root, state: context, deadline: deadline)
                 review += leaves
@@ -228,6 +233,10 @@ struct CleanCatalog: Sendable {
         case .ollamaManifest, .ollamaBlob, .huggingFace, .lmStudio:
             // Availability and provenance are checked together at the group boundary.
             try ModelCacheReview(catalog: self).recheck(object, state: state)
+        case .hubOrphan:
+            try CleanHubOrphans(catalog: self).recheck(object, state: state)
+        case .worktreeBuild:
+            try CleanWorktreeBuilds(catalog: self).recheck(object)
         case .xcodeBuild, .simLog, .npm, .pnpm, .yarnClassic, .yarnBerry, .homebrew, .pip, .uv:
             try CleanDeveloperAdapters(catalog: self).recheck(object, state: state)
         case .sparkle, .appLog, .application, .appData, .appCache, .appContainer, .launchAgent:

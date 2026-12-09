@@ -6,6 +6,7 @@ public struct CleanCategorySummary: Codable, Equatable, Sendable {
     public let allocatedCandidateBytesUpperBound: Int64
     public let reviewCount: Int
     public let blockedCount: Int
+    public let reclaimableByRule: [String: Int64]?
 
     private enum CodingKeys: String, CodingKey {
         case category
@@ -13,6 +14,7 @@ public struct CleanCategorySummary: Codable, Equatable, Sendable {
         case allocatedCandidateBytesUpperBound = "allocated_candidate_bytes_upper_bound"
         case reviewCount = "review_count"
         case blockedCount = "blocked_count"
+        case reclaimableByRule = "reclaimable_by_rule"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -22,6 +24,7 @@ public struct CleanCategorySummary: Codable, Equatable, Sendable {
         try fields.encode(allocatedCandidateBytesUpperBound, forKey: .allocatedCandidateBytesUpperBound)
         try fields.encode(reviewCount, forKey: .reviewCount)
         try fields.encode(blockedCount, forKey: .blockedCount)
+        try fields.encodeIfPresent(reclaimableByRule, forKey: .reclaimableByRule)
     }
 }
 
@@ -75,7 +78,8 @@ public struct CleanSummary: Codable, Equatable, Sendable {
             let rows = (snapshot.candidates + snapshot.largeFiles).filter { $0.category == category }
             return .init(category: category, mappedBytes: snapshot.detailedMappedBytes(in: category),
                 allocatedCandidateBytesUpperBound: snapshot.candidateBytes(in: category),
-                reviewCount: rows.filter(\.selectable).count, blockedCount: rows.filter { !$0.selectable }.count)
+                reviewCount: rows.filter(\.selectable).count, blockedCount: rows.filter { !$0.selectable }.count,
+                reclaimableByRule: ScanSnapshot.reclaimableByRule(rows))
         }
     }
 
@@ -125,6 +129,7 @@ public struct CleanSummary: Codable, Equatable, Sendable {
               coverage.rootsScanned >= 0, coverage.rootsMissing >= 0, coverage.rootsBlocked >= 0, coverage.entriesVisited >= 0
         else { return false }
         return categories.allSatisfy { $0.allocatedCandidateBytesUpperBound >= 0 && ($0.mappedBytes ?? 0) >= 0 &&
-            $0.reviewCount >= 0 && $0.blockedCount >= 0 }
+            $0.reviewCount >= 0 && $0.blockedCount >= 0 &&
+            ($0.reclaimableByRule?.values.allSatisfy { $0 >= 0 } ?? true) }
     }
 }

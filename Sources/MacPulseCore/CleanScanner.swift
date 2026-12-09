@@ -221,6 +221,7 @@ private final class CleanScanPass: @unchecked Sendable {
             (".cache/huggingface/hub/blobs", "Hugging Face shared blobs", .aiModels),
             (".cache/huggingface/hub", "Hugging Face and MLX Hub downloads", .aiModels),
             (".lmstudio/models", "LM Studio model store", .aiModels),
+            (".t3/worktrees", "T3 worktree builds", .developer),
             ("Library/Developer/Xcode/DerivedData", "Xcode build artifacts", .developer),
             ("Library/Logs/CoreSimulator", "Simulator logs", .developer),
             ("Library/Developer/CoreSimulator/Devices", "Simulator device data", .developer),
@@ -290,8 +291,10 @@ private struct CleanMapCursor {
         if identity.isDirectory {
             let nested = [".cache/huggingface/hub/blobs", "Library/Logs/CoreSimulator", "Library/Caches/Homebrew",
                           "Library/Caches/Yarn", "Library/Caches/pip", "Library/Caches/uv"]
+            let scope: CleanStorageReview.Scope = root.location.components == CleanWorktreeBuilds.rootPath
+                ? .worktreeBuilds : .catalog
             inventory = try .init(root: url, device: device, omitted: Set(nested.map { home.path + "/" + $0 }),
-                                  scope: .catalog, home: home, hardlinks: hardlinks)
+                                  scope: scope, home: home, hardlinks: hardlinks)
             rootSize = .init()
         } else {
             inventory = nil

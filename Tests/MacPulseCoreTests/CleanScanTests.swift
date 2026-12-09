@@ -109,7 +109,8 @@ final class CleanScanTests: XCTestCase {
                                            commands: fixture.commands(active: "/bin/ollama"), environment: [:]).scan()
         for snapshot in [idle, active] {
             let models = snapshot.candidates.filter { $0.category == .aiModels }
-            XCTAssertEqual(models.count, 3)
+            XCTAssertEqual(models.count, 4)
+            XCTAssertTrue(models.contains { $0.url.lastPathComponent == hash && $0.evidence.contains("last 24 hours") })
             XCTAssertTrue(models.allSatisfy { $0.risk == .keep && !$0.selectable })
             XCTAssertEqual(snapshot.candidateBytes(in: .aiModels), 0)
         }

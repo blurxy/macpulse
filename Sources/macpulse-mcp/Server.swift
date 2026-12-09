@@ -73,7 +73,7 @@ actor AgentTools {
              ], annotations: .init(readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false)),
         Tool(name: "clean_review", description: "Read aggregate observations already published by the MacPulse Clean app.",
              inputSchema: ["type": "object", "properties": [
-                "area": ["type": "string", "enum": .array(CleanPhase2Summary.Area.allCases.map { .string($0.rawValue) })],
+                "area": ["type": "string", "enum": .array([.string("storage")] + CleanPhase2Summary.Area.allCases.map { .string($0.rawValue) })],
                 "max_age_seconds": ["type": "integer", "minimum": 30, "maximum": 86400, "default": 1800]
              ], "required": ["area"], "additionalProperties": false],
              annotations: .init(readOnlyHint: true, idempotentHint: true, openWorldHint: false))
@@ -157,8 +157,17 @@ actor AgentTools {
     }
 
     private func cleanReview(_ args: [String: Value]) throws -> Value {
-        guard Set(args.keys).isSubset(of: ["area", "max_age_seconds"]),
-              let area = args["area"]?.stringValue.flatMap(CleanPhase2Summary.Area.init(rawValue:)) else {
+        guard Set(args.keys).isSubset(of: ["area", "max_age_seconds"]), let name = args["area"]?.stringValue else {
+            throw ToolError("Supply a supported review area and optional max_age_seconds.")
+        }
+        if name == "storage" {
+            var storageArgs = args
+            storageArgs.removeValue(forKey: "area")
+            var fields = try reclaimableSpace(storageArgs).objectValue ?? [:]
+            fields["area"] = .string(name)
+            return .object(fields)
+        }
+        guard let area = CleanPhase2Summary.Area(rawValue: name) else {
             throw ToolError("Supply a supported review area and optional max_age_seconds.")
         }
         let maxAge: Int

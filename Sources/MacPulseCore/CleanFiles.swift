@@ -95,10 +95,10 @@ final class CleanDirectory: Sendable {
         return .init(info)
     }
 
-    func identity(_ name: String) throws -> CleanPathIdentity {
+    func identity(_ name: String, followingLink: Bool = false) throws -> CleanPathIdentity {
         guard Self.validName(name) else { throw CleanFailure.forbidden }
         var info = stat()
-        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw CleanFailure.io(errno) }
+        guard fstatat(fd, name, &info, followingLink ? 0 : AT_SYMLINK_NOFOLLOW) == 0 else { throw CleanFailure.io(errno) }
         return .init(info)
     }
 

@@ -14,8 +14,10 @@ final class CleanPolicyTests: XCTestCase {
         .ollamaManifest: ".ollama/models/manifests/registry.ollama.ai/library/example/latest",
         .ollamaBlob: ".ollama/models/blobs/sha256-" + String(repeating: "a", count: 64),
         .huggingFace: ".cache/huggingface/hub/models--example--fixture",
+        .hubOrphan: ".cache/huggingface/hub/blobs/aa/" + String(repeating: "a", count: 64),
         .lmStudio: ".lmstudio/models/example/fixture/weights.gguf",
         .xcodeBuild: "Library/Developer/Xcode/DerivedData/Fixture-abcdefghiabcdefghijklmnopq/Build/Products",
+        .worktreeBuild: ".t3/worktrees/example/checkout/.build",
         .simLog: "Library/Logs/CoreSimulator/CE89FBE9-7243-4D3F-8A8C-EF4000E76D79/system.log.1",
         .npm: ".npm/_cacache/content-v2",
         .pnpm: "Library/pnpm/store/v10/fixture",
@@ -50,7 +52,12 @@ final class CleanPolicyTests: XCTestCase {
             let reviewed = try fixture.objectWithFile(path, rule: rule)
             let policy = try CleanPolicy(home: fixture.root)
             let file = reviewed.location.url
-            let payload = rule == .huggingFace ? file.appendingPathComponent("refs/main") : file
+            let payload: URL
+            switch rule {
+            case .huggingFace: payload = file.appendingPathComponent("refs/main")
+            case .worktreeBuild: payload = file.appendingPathComponent("artifact")
+            default: payload = file
+            }
             try Data("changed size".utf8).write(to: payload)
             XCTAssertThrowsError(try policy.revalidate(reviewed), rule.rawValue)
             let parent = file.deletingLastPathComponent()
@@ -118,6 +125,8 @@ private extension CleanFixture {
     func objectWithFile(_ path: String, rule: CleanRuleID) throws -> CleanReviewedObject {
         if rule == .huggingFace {
             _ = try hubRepository(path)
+        } else if rule == .worktreeBuild {
+            _ = try file(path + "/artifact")
         } else {
             _ = try file(path)
         }

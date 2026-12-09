@@ -23,6 +23,7 @@ struct CleanView: View {
     var goLive: () -> Void
     var expand: () -> Void
     var renderingFixture = false
+    var fixtureReviewHome: URL? = nil
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
@@ -351,48 +352,54 @@ struct CleanView: View {
     private func candidate(_ row: CleanCandidate, large: Bool = false) -> some View {
         let title = row.handoff == .huggingFace && row.title.hasPrefix("models--")
             ? row.title.components(separatedBy: "--").last ?? row.title : row.title
-        return DisclosureGroup {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(row.originalPaths, id: \.self) { path in
-                    Text(displayPath(path)).textSelection(.enabled).font(.system(size: 11, design: .monospaced))
-                }
-                Text("\(bytes(row.size.allocated)) allocated · \(bytes(row.size.logical)) logical").font(PanelTheme.label)
-                if let date = row.modified { Text("Modified \(date.formatted(date: .abbreviated, time: .shortened))").font(PanelTheme.label) }
-                if row.sharedBytes > 0 { Text("\(bytes(row.sharedBytes)) in the shared blob store").font(PanelTheme.label) }
-                Text(row.evidence)
-                Text(row.effect)
-                if row.selectable && row.native == nil { Text("Restore works while the item stays in Trash and its original path is available.") }
-                HStack {
-                    quietButton("Reveal", symbol: "folder") { session.reveal(row.url) }
-                    quietButton("Preview", symbol: "eye") { session.preview(row.url) }
-                    if let handoff = row.handoff {
-                        Button(handoff.title) { session.handoff(handoff, at: row.url) }.buttonStyle(.link)
-                    }
+        let details = VStack(alignment: .leading, spacing: 6) {
+            ForEach(row.originalPaths, id: \.self) { path in
+                let fixturePath = fixtureReviewHome.map { $0.path + "/" }
+                let display = fixturePath.flatMap { path.path.hasPrefix($0) ? "~/" + path.path.dropFirst($0.count) : nil }
+                Text(display ?? displayPath(path)).textSelection(.enabled).font(.system(size: 11, design: .monospaced))
+            }
+            Text("\(bytes(row.size.allocated)) allocated · \(bytes(row.size.logical)) logical").font(PanelTheme.label)
+            if let date = row.modified { Text("Modified \(date.formatted(date: .abbreviated, time: .shortened))").font(PanelTheme.label) }
+            if row.sharedBytes > 0 { Text("\(bytes(row.sharedBytes)) in the shared blob store").font(PanelTheme.label) }
+            Text(row.evidence)
+            Text(row.effect)
+            if row.selectable && row.native == nil { Text("Restore works while the item stays in Trash and its original path is available.") }
+            HStack {
+                quietButton("Reveal", symbol: "folder") { session.reveal(row.url) }
+                quietButton("Preview", symbol: "eye") { session.preview(row.url) }
+                if let handoff = row.handoff {
+                    Button(handoff.title) { session.handoff(handoff, at: row.url) }.buttonStyle(.link)
                 }
             }
-            .foregroundStyle(.secondary)
-            .padding(.top, 6)
-        } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(title).fontWeight(.semibold).lineLimit(2)
-                    Spacer(minLength: 6)
-                    Text(bytes(row.size.allocated)).font(PanelTheme.labelStrong).monospacedDigit()
-                }
-                if large {
-                    Text(row.lastOpened.map { "Last opened " + $0.formatted(date: .abbreviated, time: .omitted) } ?? "Last opened unavailable")
-                        .font(PanelTheme.label).foregroundStyle(.secondary)
-                    if !row.selectable { Text("View only").font(PanelTheme.label).foregroundStyle(.secondary) }
-                } else {
-                    PanelBadge(label: row.risk.label + " · " + row.owner, symbol: riskIcon(row.risk),
-                               tint: riskColor(row.risk))
-                }
-                if row.selectable && (renderingFixture || row.qualifiesForLiveMove) {
-                    Toggle("Select \(title)", isOn: Binding(
-                        get: { session.selection.contains(row.id) },
-                        set: { _ in session.toggle(row) }
-                    )).toggleStyle(.checkbox).disabled(session.stale || (!renderingFixture && !session.writesEnabled))
-                }
+        }
+        .foregroundStyle(.secondary)
+        .padding(.top, 6)
+        let label = VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title).fontWeight(.semibold).lineLimit(2)
+                Spacer(minLength: 6)
+                Text(bytes(row.size.allocated)).font(PanelTheme.labelStrong).monospacedDigit()
+            }
+            if large {
+                Text(row.lastOpened.map { "Last opened " + $0.formatted(date: .abbreviated, time: .omitted) } ?? "Last opened unavailable")
+                    .font(PanelTheme.label).foregroundStyle(.secondary)
+                if !row.selectable { Text("View only").font(PanelTheme.label).foregroundStyle(.secondary) }
+            } else {
+                PanelBadge(label: row.risk.label + " · " + row.owner, symbol: riskIcon(row.risk),
+                           tint: riskColor(row.risk))
+            }
+            if row.selectable && (renderingFixture || row.qualifiesForLiveMove) {
+                Toggle("Select \(title)", isOn: Binding(
+                    get: { session.selection.contains(row.id) },
+                    set: { _ in session.toggle(row) }
+                )).toggleStyle(.checkbox).disabled(session.stale || (!renderingFixture && !session.writesEnabled))
+            }
+        }
+        return Group {
+            if fixtureReviewHome != nil && row.selectable {
+                DisclosureGroup(isExpanded: .constant(true)) { details } label: { label }
+            } else {
+                DisclosureGroup { details } label: { label }
             }
         }
         .padding(PanelTheme.padding)

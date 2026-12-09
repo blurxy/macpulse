@@ -12,8 +12,10 @@ enum CleanRuleID: String, Codable, CaseIterable, Sendable {
     case ollamaManifest = "ollama_manifest.v1"
     case ollamaBlob = "ollama_unreferenced_blob.v1"
     case huggingFace = "hugging_face_repo.v1"
+    case hubOrphan = "hugging_face_orphan.v1"
     case lmStudio = "lm_studio_download.v1"
     case xcodeBuild = "xcode_build.v1"
+    case worktreeBuild = "t3_worktree_build.v1"
     case simLog = "simulator_rotated_log.v1"
     case npm = "npm_download.v1"
     case pnpm = "pnpm_unreferenced_store.v1"
@@ -30,8 +32,8 @@ enum CleanRuleID: String, Codable, CaseIterable, Sendable {
 
     var category: CleanCategory {
         switch self {
-        case .ollamaManifest, .ollamaBlob, .huggingFace, .lmStudio: return .aiModels
-        case .derivedData, .xcodeBuild, .simLog, .npm, .pnpm, .yarnClassic, .yarnBerry, .homebrew, .pip, .uv: return .developer
+        case .ollamaManifest, .ollamaBlob, .huggingFace, .hubOrphan, .lmStudio: return .aiModels
+        case .derivedData, .xcodeBuild, .worktreeBuild, .simLog, .npm, .pnpm, .yarnClassic, .yarnBerry, .homebrew, .pip, .uv: return .developer
         case .application, .appData, .appCache, .appContainer, .launchAgent: return .appLeftovers
         case .cacheLeaf, .browserAutomation, .largeFile, .sparkle, .appLog: return .systemData
         }
@@ -78,6 +80,8 @@ enum CleanRuleID: String, Codable, CaseIterable, Sendable {
                 p[3].hasPrefix("sha256-") && Self.hex(String(p[3].dropFirst(7)), length: 64)
         case .huggingFace:
             return p.count == 4 && p.starts(with: [".cache", "huggingface", "hub"]) && Self.hubName(p[3])
+        case .hubOrphan:
+            return CleanHubCache.orphanBlob(at: location) != nil
         case .lmStudio:
             return p.count >= 5 && p.count <= 6 && p.starts(with: [".lmstudio", "models"]) &&
                 Self.validID(p[2]) && Self.validID(p[3]) && ["gguf", "safetensors"].contains(location.url.pathExtension.lowercased())
@@ -85,6 +89,9 @@ enum CleanRuleID: String, Codable, CaseIterable, Sendable {
             guard p.starts(with: ["Library", "Developer", "Xcode", "DerivedData"]) else { return false }
             return (p.count == 5 && p[4] == "ModuleCache.noindex") ||
                 (p.count == 7 && p[5] == "Build" && ["Intermediates.noindex", "Products"].contains(p[6]))
+        case .worktreeBuild:
+            return p.count == 5 && p.starts(with: [".t3", "worktrees"]) &&
+                [".build", "build"].contains(p[4])
         case .simLog:
             return p.count == 5 && p.starts(with: ["Library", "Logs", "CoreSimulator"]) &&
                 UUID(uuidString: p[3]) != nil && Self.rotated(p[4])
@@ -188,18 +195,26 @@ struct CleanPolicy: Sendable {
 
     func inspect(_ location: CleanLocation, rule: CleanRuleID, owner: String,
                  deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 4) throws -> CleanReviewedObject {
-        guard rule.accepts(location, home: home) else { throw CleanFailure.forbidden }
-        let parent = try location.parent(device: device, exact: true) { directory in
-            let info = try directory.identity()
-            guard !info.isDataless, !info.isImmutable, !(try CleanBoundary.gitMetadata(in: directory))
-            else { throw CleanFailure.forbidden }
-        }
+        let parent = try reviewedParent(location, rule: rule, exact: true)
         let identity = try parent.identity()
         guard identity.uid == getuid(), identity.mode & 0o200 != 0, identity.mode & 0o022 == 0 else {
             throw CleanFailure.notOwned
         }
         let stamp = try tree(parent: parent, name: location.name, original: location.url, rule: rule, deadline: deadline)
         return .init(rule: rule, location: location, parent: identity, stamp: stamp, owner: owner)
+    }
+
+    func reviewedParent(_ location: CleanLocation, rule: CleanRuleID, exact: Bool) throws -> CleanDirectory {
+        guard rule.accepts(location, home: home) else { throw CleanFailure.forbidden }
+        var depth = 0
+        return try location.parent(device: device, exact: exact) { directory in
+            let info = try directory.identity()
+            // The worktree itself is the direct parent of its build output.
+            let isWorktree = rule == .worktreeBuild && depth == location.components.count - 1
+            guard !info.isDataless, !info.isImmutable else { throw CleanFailure.forbidden }
+            if !isWorktree, try CleanBoundary.gitMetadata(in: directory) { throw CleanFailure.forbidden }
+            depth += 1
+        }
     }
 
     func revalidate(_ object: CleanReviewedObject) throws {
@@ -211,7 +226,8 @@ struct CleanPolicy: Sendable {
               deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 4) throws -> CleanTreeStamp {
         let first = try parent.identity(name)
         let isHub = rule == .huggingFace
-        guard !isHub || first.isDirectory else { throw CleanFailure.forbidden }
+        guard (!(isHub || rule == .worktreeBuild) || first.isDirectory),
+              (rule != .hubOrphan || first.isFile && first.links == 1) else { throw CleanFailure.forbidden }
         var hub = CleanHubCache.Layout()
         var digest = SHA256()
         var count = 0
@@ -241,7 +257,7 @@ struct CleanPolicy: Sendable {
                     let blob = try CleanHubCache.blobName(target, from: relative)
                     hub.links[relative[1], default: [:]][relative.dropFirst(2).joined(separator: "/")] = blob
                 } else {
-                    guard [.cacheLeaf, .browserAutomation, .derivedData, .largeFile].contains(rule)
+                    guard [.cacheLeaf, .browserAutomation, .derivedData, .largeFile, .worktreeBuild].contains(rule)
                     else { throw CleanFailure.forbidden }
                 }
                 digest.update(data: Data(target.utf8))

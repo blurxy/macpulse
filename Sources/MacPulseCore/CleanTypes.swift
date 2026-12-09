@@ -223,7 +223,11 @@ public struct ScanSnapshot: Identifiable, Sendable {
     public let trashBytes: Int64?
 
     public var reclaimableByRule: [String: Int64] {
-        (candidates + largeFiles).filter(\.qualifiesForLiveMove).reduce(into: [:]) { totals, row in
+        Self.reclaimableByRule(candidates + largeFiles)
+    }
+
+    static func reclaimableByRule(_ rows: [CleanCandidate]) -> [String: Int64] {
+        rows.filter(\.qualifiesForLiveMove).reduce(into: [:]) { totals, row in
             guard let rule = row.native?.ruleLabel ?? row.objects.first?.rule.rawValue else { return }
             totals[rule] = CleanSize.add(totals[rule, default: 0], row.size.exclusive)
         }

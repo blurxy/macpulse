@@ -3,7 +3,9 @@ import Foundation
 
 public enum CleanRelease {
     // Record native Trash qualification for each enabled rule in the release report.
-    static let qualifiedTrashRules: Set<CleanRuleID> = [.appLog, .huggingFace, .cacheLeaf, .browserAutomation, .largeFile, .derivedData]
+    static let qualifiedTrashRules: Set<CleanRuleID> = [
+        .appLog, .huggingFace, .hubOrphan, .cacheLeaf, .browserAutomation, .largeFile, .derivedData, .worktreeBuild
+    ]
     public static var liveActionsQualified: Bool { !qualifiedTrashRules.isEmpty }
     public static let serviceActionsQualified = false
     public static let advancedProcessActionsQualified = false
@@ -419,12 +421,7 @@ public actor CleanExecutor {
     }
 
     private func originalParent(_ object: CleanReviewedObject, policy: CleanPolicy, exact: Bool = false) throws -> CleanDirectory {
-        guard object.rule.accepts(object.location, home: home) else { throw CleanFailure.forbidden }
-        let parent = try object.location.parent(device: policy.device, exact: exact) { folder in
-            let info = try folder.identity()
-            guard !info.isImmutable, !info.isDataless, !(try CleanBoundary.gitMetadata(in: folder))
-            else { throw CleanFailure.forbidden }
-        }
+        let parent = try policy.reviewedParent(object.location, rule: object.rule, exact: exact)
         let info = try parent.identity()
         guard info.sameObject(as: object.parent), info.uid == getuid(), info.mode & 0o022 == 0 else { throw CleanFailure.changed }
         return parent

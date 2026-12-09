@@ -108,11 +108,23 @@ enum CleanProof {
         try encoded.write(to: data.appendingPathComponent("live-proof.json"), options: .atomic)
     }
 
-    static func renderV2(in destination: URL, data: URL) async throws {
+    static func renderV2(in destination: URL, data: URL, fixtureHome: URL? = nil) async throws {
         let files = FileManager.default
         try files.createDirectory(at: destination, withIntermediateDirectories: true)
         try files.createDirectory(at: data, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let session = CleanSession(directory: data, isolated: true)
+        if let fixtureHome {
+            let snapshot = try await CleanScanner(home: fixtureHome, directory: data).scan()
+            try CleanSummary(snapshot: snapshot).publish(in: data)
+            session.snapshot = snapshot
+            for category in [CleanCategory.aiModels, .developer] {
+                session.showReview(category)
+                try capture(session, scheme: .dark, named: category.rawValue, in: destination,
+                            fixture: true, fixtureReviewHome: fixtureHome)
+            }
+            try compare("dark", pages: ["ai_models", "developer"], named: "dark-storage-review", in: destination)
+            return
+        }
         let started = ProcessInfo.processInfo.systemUptime
         session.scan()
         while session.phase == .scanning { try await Task.sleep(for: .milliseconds(100)) }
@@ -162,8 +174,9 @@ enum CleanProof {
     }
 
     private static func capture(_ session: CleanSession, scheme: ColorScheme, named name: String, in destination: URL,
-                                fixture: Bool = false) throws {
-        try captureView(CleanView(session: session, goLive: {}, expand: {}, renderingFixture: fixture),
+                                fixture: Bool = false, fixtureReviewHome: URL? = nil) throws {
+        try captureView(CleanView(session: session, goLive: {}, expand: {}, renderingFixture: fixture,
+                                  fixtureReviewHome: fixtureReviewHome),
                         scheme: scheme, named: name, in: destination)
     }
 
