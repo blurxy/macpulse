@@ -194,14 +194,17 @@ public struct CleanMapRow: Identifiable, Sendable {
     public let size: CleanSize
     public let entries: Int
     public let partial: Bool
+    public let isInventorySummary: Bool
 
-    public init(url: URL, title: String, category: CleanCategory, size: CleanSize, entries: Int, partial: Bool) {
+    public init(url: URL, title: String, category: CleanCategory, size: CleanSize, entries: Int, partial: Bool,
+                isInventorySummary: Bool = false) {
         self.url = url
         self.title = title
         self.category = category
         self.size = size
         self.entries = entries
         self.partial = partial
+        self.isInventorySummary = isInventorySummary
     }
 }
 
@@ -248,6 +251,13 @@ public struct ScanSnapshot: Identifiable, Sendable {
         self.trashBytes = trashBytes
     }
 
+    public func detailedMappedBytes(in category: CleanCategory) -> Int64? {
+        // Top-level inventory also includes detailed child locations. Keep
+        // those subtotals available in the map without adding them again.
+        map.lazy.filter { $0.category == category && !$0.isInventorySummary }
+            .reduce(nil as Int64?) { CleanSize.add($0 ?? 0, $1.size.allocated) }
+    }
+
     public func candidateBytes(in category: CleanCategory) -> Int64 {
         (candidates + largeFiles).lazy.filter { $0.category == category && $0.qualifiesForLiveMove }
             .reduce(0) { CleanSize.add($0, $1.size.exclusive) }
@@ -266,11 +276,16 @@ public struct CleanProgress: Sendable {
     public let category: CleanCategory
     public let entries: Int
     public let latestIssue: CleanScanIssue?
+    public let mappedBytes: Int64
+    public let area: String?
 
-    public init(category: CleanCategory, entries: Int, latestIssue: CleanScanIssue? = nil) {
+    public init(category: CleanCategory, entries: Int, latestIssue: CleanScanIssue? = nil,
+                mappedBytes: Int64 = 0, area: String? = nil) {
         self.category = category
         self.entries = entries
         self.latestIssue = latestIssue
+        self.mappedBytes = mappedBytes
+        self.area = area
     }
 }
 

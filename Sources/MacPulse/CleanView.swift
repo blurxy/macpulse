@@ -179,9 +179,11 @@ struct CleanView: View {
                 PanelRing(symbol: "internaldrive", active: !animationDisabled)
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Scanning storage").font(PanelTheme.title)
-                    Text(session.progress?.category.title ?? "Reading disk metadata")
+                    Text(session.progress?.area ?? "Reading disk metadata")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .foregroundStyle(.secondary)
-                    Text("\((session.progress?.entries ?? 0).formatted()) entries checked")
+                    Text("\(bytes(session.progress?.mappedBytes ?? 0)) mapped")
                         .font(.system(size: 12, weight: .semibold)).monospacedDigit()
                 }
                 Spacer(minLength: 0)
@@ -190,7 +192,6 @@ struct CleanView: View {
             .padding(15)
             .modifier(PanelCard(hero: true))
             if animationDisabled { ProgressView().controlSize(.small).accessibilityLabel("Scan in progress") }
-            Text("MacPulse is looking at local caches, apps and model stores.").foregroundStyle(.secondary)
             if let issue = session.progress?.latestIssue { notice(issue.detail, error: false) }
         }
     }
@@ -202,9 +203,12 @@ struct CleanView: View {
             quietButton("Large files", symbol: "doc.text.magnifyingglass") { session.browse(.largeFiles) }
             quietButton("Advanced tools", symbol: "slider.horizontal.3") { session.browse(.advanced) }
             if session.stale { notice("Previous scan. Scan again before selecting items.", error: false) }
-            if let snapshot, snapshot.coverage.partial {
-                notice(snapshot.canContinue ? "Partial map. Continue scanning for wider coverage." :
-                    "Partial coverage. The storage map lists the areas MacPulse could not inspect.", error: false)
+            if let snapshot, !session.scanPaused {
+                if snapshot.canContinue {
+                    notice("Partial map. Continue scanning for wider coverage.", error: false)
+                } else if snapshot.coverage.partial {
+                    notice("Scan complete. See the storage map for unreadable areas.", error: false)
+                }
             }
             HStack {
                 heading("By category")
@@ -259,7 +263,8 @@ struct CleanView: View {
 
     private var trashCard: some View {
         HStack {
-            Label("Trash · " + (snapshot?.trashBytes.map { bytes($0) } ?? "Size unavailable"), systemImage: "trash")
+            Label(session.fullDiskAccess ? "Trash: " + (snapshot?.trashBytes.map { bytes($0) } ?? "Size unavailable") :
+                  "Grant Full Disk Access to measure Trash", systemImage: "trash")
                 .font(PanelTheme.labelStrong)
             Spacer()
             if session.fullDiskAccess {
@@ -299,8 +304,7 @@ struct CleanView: View {
 
     private func categoryCard(_ category: CleanCategory, preview: Bool) -> some View {
         let rows = snapshot?.candidates.filter { $0.category == category } ?? []
-        let measured = snapshot?.map.filter { $0.category == category }
-            .reduce(0) { $0 + $1.size.allocated }
+        let measured = snapshot?.detailedMappedBytes(in: category)
         let review = rows.filter(\.selectable).count
         return VStack(alignment: .leading, spacing: 5) {
             Label(category.title, systemImage: category.symbol)
@@ -455,9 +459,11 @@ struct CleanView: View {
                         }.font(PanelTheme.label).foregroundStyle(.secondary)
                     } label: { metadataLine(row.title, bytes(row.size.allocated)) }
                 }
-                if let issues = snapshot?.issues, !issues.isEmpty {
-                    heading("Coverage")
-                    ForEach(issues) { issue in
+                if let snapshot {
+                    heading("Scan coverage")
+                    Text(snapshot.canContinue || session.scanPaused ? "Paused" : "Complete")
+                        .font(PanelTheme.labelStrong)
+                    ForEach(snapshot.issues) { issue in
                         Text(issue.location + "\n" + issue.detail).font(PanelTheme.label).foregroundStyle(.secondary)
                     }
                 }
@@ -629,12 +635,16 @@ struct CleanView: View {
             } else {
                 switch session.phase {
                 case .idle:
-                    primary("Scan storage", symbol: "magnifyingglass") { session.scan() }
-                        .keyboardShortcut(.defaultAction)
+                    if session.scanPaused {
+                        primary("Continue", symbol: "play") { session.scan(continuing: true) }
+                    } else {
+                        primary("Scan storage", symbol: "magnifyingglass") { session.scan() }
+                            .keyboardShortcut(.defaultAction)
+                    }
                 case .scanning: primary("Cancel", symbol: "xmark") { session.stop() }
                 case .cleaning: primary("Stop", symbol: "stop") { session.stop() }
                 case .results:
-                    if snapshot?.canContinue == true {
+                    if session.scanPaused || snapshot?.canContinue == true {
                         Button("Continue") { session.scan(continuing: true) }
                             .buttonStyle(.plain).foregroundStyle(Palette.accent)
                     } else {

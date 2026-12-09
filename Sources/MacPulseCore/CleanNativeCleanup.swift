@@ -155,10 +155,11 @@ struct CleanNativeCleanup {
                 let key = device.udid.uuidString
                 let path = root.child(key)
                 let item = measured[key]
+                let identity = item?.identity
                 let canDelete = available && device.state == "Shutdown" && item?.complete == true &&
-                    item?.identity.uid == getuid() && catalog.appearsClosed(path)
-                let action = canDelete ? item.map {
-                    CleanNativeAction(tool: .simulator, devices: [device.udid], location: root, identities: [key: $0.identity])
+                    identity?.uid == getuid() && catalog.appearsClosed(path)
+                let action = canDelete ? identity.map {
+                    CleanNativeAction(tool: .simulator, devices: [device.udid], location: root, identities: [key: $0])
                 } : nil
                 result.append(.init(category: .developer, title: device.name, owner: runtimeNames[runtime] ?? "CoreSimulator",
                                     url: path.url, size: item?.size ?? .init(), native: action, risk: canDelete ? .inspect : .keep,
@@ -173,10 +174,10 @@ struct CleanNativeCleanup {
             var identities: [String: CleanPathIdentity] = [:]
             for id in ids {
                 let key = id.uuidString
-                guard let item = measured[key], item.complete, item.identity.uid == getuid(),
+                guard let item = measured[key], item.complete, let identity = item.identity, identity.uid == getuid(),
                       catalog.appearsClosed(root.child(key)) else { continue }
                 size.add(item.size)
-                identities[key] = item.identity
+                identities[key] = identity
             }
             let canDelete = available && unavailable.allSatisfy { $0.state == "Shutdown" } && identities.count == ids.count
             let action = canDelete ? CleanNativeAction(tool: .unavailableSimulators, devices: ids, location: root,

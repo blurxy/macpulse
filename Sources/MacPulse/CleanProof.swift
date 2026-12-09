@@ -113,9 +113,11 @@ enum CleanProof {
         try files.createDirectory(at: destination, withIntermediateDirectories: true)
         try files.createDirectory(at: data, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let session = CleanSession(directory: data, isolated: true)
+        let started = ProcessInfo.processInfo.systemUptime
         session.scan()
         while session.phase == .scanning { try await Task.sleep(for: .milliseconds(100)) }
         guard let snapshot = session.snapshot else { throw CleanFailure.unavailable }
+        let scanSeconds = ProcessInfo.processInfo.systemUptime - started
         let fixture = data.appendingPathComponent("Example")
         let example: ScanSnapshot?
         if files.fileExists(atPath: fixture.path) {
@@ -149,6 +151,9 @@ enum CleanProof {
                 result[category.rawValue] = snapshot.candidateBytes(in: category)
             },
             "coverage": snapshot.coverage.reasons.map(\.rawValue).sorted(),
+            "walkStatus": snapshot.canContinue ? "paused" : "complete",
+            "entriesVisited": snapshot.coverage.entriesVisited,
+            "scanSeconds": scanSeconds,
             "trash": snapshot.trashBytes.map { $0 as Any } ?? NSNull(),
             "fullDiskAccess": snapshot.fullDiskAccess
         ]

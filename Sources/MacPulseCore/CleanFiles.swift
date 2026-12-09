@@ -340,19 +340,16 @@ enum CleanBoundary {
             key.hasPrefix("com.apple.photos") || key.hasPrefix("com.apple.mail")
     }
 
-    static func protectedChild(_ name: String, in parent: URL, home: URL) -> Bool {
-        let component = key(name)
+    static func protectedChild(_ name: String, in parent: String, homeLibrary: String) -> Bool {
+        let component = name.utf8.allSatisfy { $0 < 128 } ? name.lowercased() : key(name)
         if protectedName(component) { return true }
-        // The cursor already verified the ancestry. Only a named child can
-        // enter a new protected subtree from this parent.
-        let path = parent.path
-        guard path.hasPrefix(home.path + "/Library/") else { return false }
-        if component.hasPrefix("com.apple."), parent.deletingLastPathComponent().path == home.path + "/Library" {
+        guard parent.hasPrefix(homeLibrary + "/") else { return false }
+        if component.hasPrefix("com.apple."), !parent.dropFirst(homeLibrary.count + 1).contains("/") {
             return true
         }
-        if path == home.path + "/Library/Application Support" {
+        if parent == homeLibrary + "/Application Support" {
             return ["macpulse", "fileprovider", "clouddocs", "mobilesync", "thunderbird", "outlook",
-                    "dropbox", "onedrive", "googledrive", "cloudstorage", "icloud"].contains { component.contains($0) }
+                    "dropbox", "onedrive", "googledrive", "cloudstorage", "icloud", "box"].contains { component.contains($0) }
         }
         return false
     }

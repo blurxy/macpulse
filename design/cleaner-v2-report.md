@@ -52,3 +52,27 @@ The screenshots show the installed SwiftUI views at the standard popover size in
 | Large files | [Dark](screens/v2/dark-large-files.png) | [Light](screens/v2/light-large-files.png) |
 
 With the scan finished and the Clean panel closed, ten samples of the installed process read 0.0–0.1% CPU. It used 0.08 CPU seconds over the approximately 18 seconds between the first and last samples, about 0.44% of a core.
+
+## Full-disk coverage
+
+Clean reads batches of directory metadata on a utility-priority task. The home and Data volume inventories share one tally of linked files. The Data walk skips the home tree already measured. The walk skips other volumes, symbolic link targets, evicted files, and protected trees and packages. Trash uses a separate read-only pass so its own allocated size includes its contents. Category cards use the detailed locations. The storage map shows the wider folder totals and the unique mapped allocation.
+
+The scanning screen shows mapped bytes and the area being read. Cancel or closing the last Clean surface pauses work. Continue resumes from the current directory offsets while MacPulse is open. The completed walk reports unreadable areas in the storage map and reviews the cleanup rules before showing the reclaimable estimate.
+
+The full Swift suite ran **82 tests**, with **81 passes**, zero failures, and one skip. The skipped opt-in integration test would write generated items to the real home Trash. The fixture tests verified Trash allocation, hard links, sparse files, package boundaries, and scan continuation. The isolated monitor averaged **0.36% of one CPU core** over **60.4 seconds** with Clean closed. The peak of 31 samples was **0.4%**.
+
+The existing LaunchAgent bundle still verifies with authority **MacPulse Local Signing**. Signing the revised bundle required fresh approval for the login keychain, so the update stopped before installation. The live home Trash size and the installed Full Disk Access scan remain unverified.
+
+The standalone release scanner traversed the mounted Data volume with normal user permissions. It finished in **75.4 seconds**, checked **3,111,370 entries**, and mapped **260,656,685,056 bytes (260.66 GB)**. `df` reported **396.89 GB used** at the start. The walk finished with permission restrictions and reported them without a time-budget reason. Protected and unreadable trees and filesystem allocations contribute to the difference.
+
+The read-only results capture completed the accessible-home walk in **101.3 seconds** and mapped **204,676,440,064 bytes (204.68 GB)** across **3,184,434 visited entries**. `clean-v2-readonly.json` reported `complete` with a permission restriction. The headline showed **1.02 GB potentially reclaimable**. Its unrounded value matches the sum below.
+
+| Cleanup rule | Reclaimable bytes |
+| --- | ---: |
+| Closed app caches | 974,819,328 |
+| Homebrew cleanup | 44,441,600 |
+| Browser automation caches | 0 |
+| Xcode DerivedData | 86,016 |
+| **Total** | **1,019,346,944** |
+
+The capture shows the prompt to grant Full Disk Access for Trash. [Dark results](screens/v2-full/dark-results.png) · [Light results](screens/v2-full/light-results.png)

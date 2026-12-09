@@ -53,6 +53,7 @@ final class CleanSession: ObservableObject {
     @Published var page: Page = .overview
     @Published var snapshot: ScanSnapshot?
     @Published var progress: CleanProgress?
+    @Published var scanPaused = false
     @Published var operationProgress: CleanOperationUpdate?
     @Published var operation: CleanOperation?
     @Published var selection: Set<UUID> = []
@@ -144,6 +145,7 @@ final class CleanSession: ObservableObject {
         page = .overview
         phase = .scanning
         progress = nil
+        scanPaused = false
         selection.removeAll()
         category = nil
         uninstall = nil
@@ -153,7 +155,7 @@ final class CleanSession: ObservableObject {
         let records = records
         let directory = directory
         let scanner = scanner
-        work = Task { [weak self] in
+        work = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             defer { work = nil }
             do {
@@ -164,7 +166,6 @@ final class CleanSession: ObservableObject {
                         self?.progress = value
                     }
                 }
-                try Task.checkCancellation()
                 try await Task.detached(priority: .utility) {
                     try CleanSummary(snapshot: result).publish(in: directory)
                     try records.log(.scanFinished, operation: request, detail: result.coverage.partial ? "Partial coverage" : "Scan complete")
@@ -177,8 +178,9 @@ final class CleanSession: ObservableObject {
             } catch is CancellationError {
                 try? await Task.detached(priority: .utility) { try records.log(.scanCancelled, operation: request) }.value
                 stale = snapshot != nil
+                scanPaused = await scanner.hasCheckpoint
                 phase = snapshot == nil ? .idle : .results
-                message = "Scan cancelled."
+                message = scanPaused ? "Scan paused. Continue from where you left off." : "Scan cancelled."
             } catch {
                 try? await Task.detached(priority: .utility) { try records.log(.scanFailed, operation: request) }.value
                 stale = snapshot != nil

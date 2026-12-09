@@ -201,6 +201,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
             goLive: { [weak self] in
                 self?.clean.panelActive = false
                 self?.resizePanel()
+                self?.pauseHiddenCleanScan()
             }, expand: { [weak self] in self?.showCleanWindow() }
         ))
         popover.contentSize = NSSize(width: PanelTheme.width, height: panelHeight)
@@ -312,7 +313,15 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
     func applicationDidHide(_ notification: Notification) { updateCadence() }
     func applicationDidUnhide(_ notification: Notification) { updateCadence() }
 
+    private func pauseHiddenCleanScan() {
+        let window = windows[.clean]
+        let visible = !NSApp.isHidden && (popover.isShown && clean.panelActive ||
+                                        window?.isVisible == true && window?.isMiniaturized == false)
+        if !visible && clean.phase == .scanning { clean.stop() }
+    }
+
     private func updateCadence() {
+        pauseHiddenCleanScan()
         let visible = popover.isShown || windows.values.contains { $0.isVisible && !$0.isMiniaturized }
         if highFrequency != visible {
             highFrequency = visible
