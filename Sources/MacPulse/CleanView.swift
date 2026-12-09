@@ -585,7 +585,7 @@ struct CleanView: View {
             Spacer(minLength: 0)
             if !onOverview || session.phase == .review {
                 primary("Move to Trash", symbol: "trash") { session.confirmation = .trash }
-                    .disabled(session.selection.isEmpty || !session.writesEnabled || session.stale)
+                    .disabled(!session.canMoveSelection)
             } else {
                 switch session.phase {
                 case .idle:

@@ -90,6 +90,7 @@ final class CleanSession: ObservableObject {
     }
 
     var writesEnabled: Bool { CleanRelease.liveActionsQualified && !isolated }
+    var canMoveSelection: Bool { writesEnabled && !stale && !selection.isEmpty }
     var selectedRows: [CleanCandidate] {
         (uninstall?.matched ?? snapshot?.candidates ?? []).filter { selection.contains($0.id) }
     }

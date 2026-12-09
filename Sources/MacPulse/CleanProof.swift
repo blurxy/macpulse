@@ -81,10 +81,27 @@ enum CleanProof {
                     "held_reasons": kept.mapValues { $0.count },
                     "visible_bytes": snapshot.map.filter { $0.category == category }.reduce(0) { $0 + $1.size.allocated }]
         }
+        let homeTrashAccess = CleanRelease.canInspectHomeTrash()
+        let liveRows = snapshot.candidates.filter(\.qualifiesForLiveMove)
+        var moveButtonEnabled = false
+        if homeTrashAccess, let first = liveRows.first {
+            // Render the production selection gate in an offscreen window. The
+            // scan and its journal stay in the separate proof data directory.
+            let review = CleanSession(directory: data, isolated: false)
+            review.snapshot = snapshot
+            review.showReview(first.category)
+            review.toggle(first)
+            moveButtonEnabled = review.canMoveSelection
+            try capture(review, scheme: .dark, named: "live-selected", in: destination)
+            try compare("dark", pages: ["results", "live-selected"], named: "live-enabled-dark", in: destination)
+        }
+
         let memory = CleanPhase2Summary.read(.memory, in: data)
         let report: [String: Any] = [
             "categories": categories, "partial": snapshot.coverage.partial,
-            "home_trash_access": CleanRelease.canInspectHomeTrash(),
+            "home_trash_access": homeTrashAccess, "live_eligible_count": liveRows.count,
+            "move_button_enabled": moveButtonEnabled, "headline_bytes": snapshot.candidateBytes,
+            "visited_entries": snapshot.coverage.entriesVisited,
             "memory_review": ["status": memory.status.rawValue, "process_count": memory.observation?.reviewedCount ?? 0]
         ]
         let encoded = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
@@ -103,6 +120,7 @@ enum CleanProof {
         let bounds = NSRect(x: 0, y: 0, width: PanelTheme.width, height: PanelTheme.height)
         let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.ignoresMouseEvents = true
         defer { window.close() }
         window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
         let host = NSHostingView(rootView: view)
@@ -120,10 +138,10 @@ enum CleanProof {
         try png.write(to: file, options: .atomic)
     }
 
-    private static func compare(_ appearance: String, in directory: URL) throws {
+    private static func compare(_ appearance: String, pages: [String] = ["live", "results", "review", "advanced"],
+                                named: String? = nil, in directory: URL) throws {
         let width = Int(PanelTheme.width) * 2
         let height = Int(PanelTheme.height) * 2
-        let pages = ["live", "results", "review", "advanced"]
         guard let context = CGContext(data: nil, width: width * pages.count, height: height, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
@@ -138,7 +156,8 @@ enum CleanProof {
         guard let capture = context.makeImage(),
               let png = NSBitmapImageRep(cgImage: capture).representation(using: .png, properties: [:])
         else { throw CleanFailure.unavailable }
-        try png.write(to: directory.appendingPathComponent("\(appearance)-comparison.png"), options: .atomic)
+        let file = (named ?? "\(appearance)-comparison") + ".png"
+        try png.write(to: directory.appendingPathComponent(file), options: .atomic)
     }
 
     private static func row(_ name: String, _ category: CleanCategory, bytes: Int64) -> CleanMapRow {

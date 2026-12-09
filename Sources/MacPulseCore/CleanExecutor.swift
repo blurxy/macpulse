@@ -3,7 +3,7 @@ import Foundation
 
 public enum CleanRelease {
     // Record native Trash qualification for each enabled rule in the release report.
-    static let qualifiedTrashRules: Set<CleanRuleID> = []
+    static let qualifiedTrashRules: Set<CleanRuleID> = [.appLog, .huggingFace]
     public static var liveActionsQualified: Bool { !qualifiedTrashRules.isEmpty }
     public static let serviceActionsQualified = false
     public static let advancedProcessActionsQualified = false
@@ -11,11 +11,10 @@ public enum CleanRelease {
     public static func canInspectHomeTrash() -> Bool {
         let home = FileManager.default.homeDirectoryForCurrentUser
         do {
-            let trash = try CleanDirectory.open(home.appendingPathComponent(".Trash"))
+            let trash = try CleanDirectory.open(home.appendingPathComponent(".Trash"), searchOnly: true)
             try trash.requirePrivate()
-            guard try trash.identity().inode.device == CleanDirectory.open(home).identity().inode.device
+            guard try trash.identity().inode.device == CleanDirectory.open(home, searchOnly: true).identity().inode.device
             else { return false }
-            _ = try trash.entries().next()
             return true
         } catch { return false }
     }
@@ -272,9 +271,9 @@ public actor CleanExecutor {
                     messages.append(message)
                 }
             }
-            if targets.contains(where: { $0.kind != .trashed }) {
-                messages.append("An item needs manual recovery before it can be restored.")
-            }
+            messages.append(contentsOf: targets.filter { $0.kind != .trashed }.map {
+                $0.note ?? "An item needs manual recovery before it can be restored."
+            })
             return .init(restored: restored, refused: targets.count - restored, messages: messages)
         }
     }
@@ -312,6 +311,7 @@ public actor CleanExecutor {
         try checkpoint?(.intent)
         var wasStaged = false
         var attemptedTrash = false
+        var returnedTrashPath = false
         do {
             try parent.renameExclusive(object.location.name, to: stage, name: object.location.name)
             wasStaged = true
@@ -323,19 +323,26 @@ public actor CleanExecutor {
             try journal.append(intent.transition(.staged))
             try checkpoint?(.staged)
             guard try stage.identity(object.location.name) == staged.identity,
-                  try CleanDirectory.open(trash.root).identity().sameObject(as: trashParent.identity())
+                  try verifiedTrashRoot(device: policy.device).identity().sameObject(as: trashParent.identity())
             else { throw CleanFailure.changed }
             attemptedTrash = true
             let destination = try trash.move(stagePath)
-            try verifyTrash(destination, object: object, policy: policy)
-            try trashParent.sync()
-            try checkpoint?(.trashed)
-            let receipt = intent.transition(.trashed, trash: destination)
+            returnedTrashPath = true
+            let receipt = intent.transition(.pending, trash: destination, note: "The Trash move needs verification.")
             try journal.append(receipt)
-            return receipt
+            try checkpoint?(.trashed)
+            let checkedTrash = try verifyTrash(destination, object: object, policy: policy)
+            guard try checkedTrash.identity().sameObject(as: trashParent.identity()) else { throw CleanFailure.changed }
+            try checkedTrash.sync()
+            try stage.sync()
+            let completed = receipt.transition(.trashed)
+            try journal.append(completed)
+            return completed
         } catch let interruption as Interrupted {
             throw interruption
         } catch {
+            // Once Foundation returns a path, recovery uses the recorded receipt.
+            if returnedTrashPath { throw error }
             if !wasStaged {
                 try? journal.append(intent.transition(.refused, note: Self.safeMessage(error)))
             } else if !attemptedTrash || (try? stage.has(object.location.name)) == true {
@@ -351,7 +358,7 @@ public actor CleanExecutor {
                     try? journal.append(intent.transition(.pending, note: "The staged item needs recovery."))
                 }
             } else {
-                try? journal.append(intent.transition(.pending, note: "The Trash move could not be verified."))
+                try? journal.append(intent.transition(.pending, note: CleanJournal.findInTrashGuidance))
             }
             throw error
         }
@@ -400,9 +407,13 @@ public actor CleanExecutor {
                 }
                 continue
             }
-            let matches = try? findInTrash(object: object, policy: policy)
-            if let destination = matches ?? nil {
-                try journal.append(event.transition(.trashed, trash: destination))
+            if let destination = event.trash {
+                if let source = try? verifyTrash(destination, object: object, policy: policy) {
+                    try source.sync()
+                    try journal.append(event.transition(.trashed))
+                }
+            } else if event.note != CleanJournal.findInTrashGuidance {
+                try journal.append(event.transition(.pending, note: CleanJournal.findInTrashGuidance))
             }
         }
     }
@@ -442,7 +453,7 @@ public actor CleanExecutor {
     }
 
     func verifiedTrashRoot(device: Int32) throws -> CleanDirectory {
-        let parent = try CleanDirectory.open(trash.root)
+        let parent = try CleanDirectory.open(trash.root, searchOnly: true)
         try parent.requirePrivate()
         guard try parent.identity().inode.device == device else { throw CleanFailure.wrongVolume }
         return parent
@@ -450,25 +461,12 @@ public actor CleanExecutor {
 
     @discardableResult
     private func verifyTrash(_ url: URL, object: CleanReviewedObject, policy: CleanPolicy) throws -> CleanDirectory {
-        guard url.deletingLastPathComponent().path == trash.root.path else { throw CleanFailure.forbidden }
+        guard url.isFileURL, url.deletingLastPathComponent().path.utf8.elementsEqual(trash.root.path.utf8)
+        else { throw CleanFailure.forbidden }
         let parent = try verifiedTrashRoot(device: policy.device)
-        try parent.requireExactName(url.lastPathComponent)
-        let stamp = try policy.tree(parent: parent, name: url.lastPathComponent, original: object.location.url, rule: object.rule)
-        guard stamp.identity.sameContentsAfterRename(as: object.stamp.identity),
-              stamp.descendants == object.stamp.descendants else { throw CleanFailure.changed }
+        guard try parent.identity(url.lastPathComponent).sameContentsAfterRename(as: object.stamp.identity)
+        else { throw CleanFailure.changed }
         return parent
-    }
-
-    private func findInTrash(object: CleanReviewedObject, policy: CleanPolicy) throws -> URL? {
-        let root = try verifiedTrashRoot(device: policy.device)
-        let names = try root.names(limit: 20_000)
-        let matches = names.filter {
-            (try? root.identity($0).sameObject(as: object.stamp.identity)) == true
-        }
-        guard matches.count == 1, let match = matches.first else { return nil }
-        let found = trash.root.appendingPathComponent(match)
-        try verifyTrash(found, object: object, policy: policy)
-        return found
     }
 
     private static func safeMessage(_ error: Error) -> String {

@@ -65,17 +65,20 @@ public struct CleanPathIdentity: Codable, Equatable, Sendable {
 
 final class CleanDirectory: Sendable {
     let fd: Int32
+    private let searchOnly: Bool
 
-    private init(fd: Int32) throws {
+    private init(fd: Int32, searchOnly: Bool) throws {
         guard fd >= 0 else { throw CleanFailure.io(errno) }
         self.fd = fd
+        self.searchOnly = searchOnly
     }
 
     deinit { close(fd) }
 
-    static func open(_ url: URL) throws -> CleanDirectory {
+    static func open(_ url: URL, searchOnly: Bool = false) throws -> CleanDirectory {
         guard url.isFileURL, url.path.hasPrefix("/") else { throw CleanFailure.forbidden }
-        var directory = try CleanDirectory(fd: Darwin.open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
+        let flags = (searchOnly ? O_SEARCH : O_RDONLY) | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var directory = try CleanDirectory(fd: Darwin.open("/", flags), searchOnly: searchOnly)
         for name in url.path.split(separator: "/") {
             directory = try directory.directory(String(name))
         }
@@ -101,7 +104,8 @@ final class CleanDirectory: Sendable {
 
     func directory(_ name: String) throws -> CleanDirectory {
         guard Self.validName(name) else { throw CleanFailure.forbidden }
-        return try CleanDirectory(fd: openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
+        let flags = (searchOnly ? O_SEARCH : O_RDONLY) | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        return try CleanDirectory(fd: openat(fd, name, flags), searchOnly: searchOnly)
     }
 
     func makeDirectory(_ name: String, allowExisting: Bool = false) throws -> CleanDirectory {
@@ -177,6 +181,7 @@ final class CleanDirectory: Sendable {
 
     // The stream has its own directory offset and owns the descriptor.
     func entries() throws -> CleanDirectoryEntries {
+        guard !searchOnly else { throw CleanFailure.forbidden }
         let streamFD = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard streamFD >= 0 else { throw CleanFailure.io(errno) }
         guard let stream = fdopendir(streamFD) else {

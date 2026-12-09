@@ -98,6 +98,7 @@ struct CleanJournalEntry: Codable, Sendable {
 }
 
 struct CleanJournal: Sendable {
+    static let findInTrashGuidance = "Find it in Trash (Put Back)."
     static let rotationBytes = 8 * 1_048_576
     static let overflowLimit = 16 * 1_048_576
     private let name = "journal.jsonl"
@@ -214,7 +215,7 @@ public struct CleanRecords: Sendable {
             guard let item = entry.item, let object = entry.reviewed else { return nil }
             return .init(id: item, transaction: entry.transaction, name: object.location.name, date: entry.timestamp,
                          bytes: entry.account ?? 0, canRestore: entry.kind == .trashed,
-                         detail: entry.kind == .trashed ? "Moved to Trash" : "Recovery needs attention")
+                         detail: entry.kind == .trashed ? "Moved to Trash" : entry.note ?? "Recovery needs attention")
         }
         return active + records.reversed().filter { $0.item == nil }.prefix(40).map { event in
             let name: String

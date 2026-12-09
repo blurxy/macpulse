@@ -1,6 +1,6 @@
 # MacPulse Clean Phase 1
 
-The signed release build runs as the MacPulse login agent from `~/Applications/MacPulse.app`. Clean exposes the storage inspector, review screens, and activity views. Production file moves and system controls are gated pending the plan's disposable-system qualification. This is a Phase 1 checkpoint.
+The signed release build runs as the MacPulse login agent from `~/Applications/MacPulse.app`. Clean exposes the storage inspector, review screens, and activity views. The live qualification below covers Trash and Restore for rotated app logs and Hugging Face Hub downloads.
 
 ## Implementation
 
@@ -8,7 +8,7 @@ The signed release build runs as the MacPulse login agent from `~/Applications/M
 | --- | --- | --- |
 | Storage inspector | `CleanTypes.swift`, `CleanFiles.swift`, `CleanScanner.swift`, `CleanPolicy.swift` | On-demand and cancellable directory traversal, allocated and logical bytes, hardlink accounting, partial coverage, volume and snapshot evidence, and an unattributed remainder. |
 | Review and ownership | `CleanCatalog.swift`, `CleanDeveloperAdapters.swift`, `CleanAppInventory.swift` | Per-category estimates, typed path rules, app ownership evidence, and user-controlled handoffs. Unproven files stay in place. |
-| Transactions | `CleanExecutor.swift`, `CleanJournal.swift` | Explicit selections, descriptor-based staging, journal transitions, exclusive restore and recovery. The live write gate is closed in this build. |
+| Transactions | `CleanExecutor.swift`, `CleanJournal.swift` | Explicit selections, descriptor-based staging, durable Trash receipts and exclusive restore. The live allowlist covers the two natively qualified rule families. |
 | Background items and maintenance | `CleanLaunchControl.swift`, `CleanMaintenance.swift`, `CleanCommand.swift` | App and launch service review, System Settings handoff, bounded command contracts, and before and after measurement fields. The live write gate is closed in this build. |
 | App and notification | `CleanSession.swift`, `CleanView.swift`, `CleanArtwork.swift`, `CleanProof.swift`, `LivePanel.swift`, `Monitor.swift`, `main.swift` | Shared state across the popover and larger window, original artwork, Reduce Motion behavior, and **Free space** routing. |
 | Read-only tool | `CleanSummary.swift`, `Sources/macpulse-mcp/Server.swift`, `README.md` | Validated, aggregate-only `reclaimable_space` query. The tool reads an atomically published summary. |
@@ -106,9 +106,11 @@ Use disposable Apple Silicon accounts or test systems with generated files. Cove
 
 ### Qualification result · 9 December 2026
 
-**Live Trash remains gated on this Mac.** On Apple Silicon with macOS 27.3 (26C5056a) and Swift 6.4.2, the standard suite passed 73 of 74 tests. The suite skips the one opt-in native qualification unless explicitly selected. The explicit native run executed that one test and stopped before moving any generated files when macOS returned `EPERM` opening `~/.Trash`. The same permission is needed to verify the returned Trash path and reconcile an interrupted move. The per-rule live allowlist remains empty. The first real cleanup is still reserved for the account owner.
+**Live Trash and Restore are enabled for rotated app logs and Hugging Face Hub downloads.** The allowlist contains `app_rotated_log.v1` and `hugging_face_repo.v1`, the two families exercised by the native suite on Apple Silicon, macOS 27.3 (26C5056a), and Swift 6.4.2.
 
-Run the native qualification with `MACPULSE_QUALIFY_TRASH=1 swift test --filter CleanNativeTrashTests` while holding the MacPulse heavy-build slot. It uses generated logs and Hub cache entries under `.build/clean-fixtures` and `~/Library/Caches/MacPulseCleanQualification/`. The test checks returned Trash names, content hashes, inode identity, destination conflicts, replaced parents, missing Trash items, interruptions at all four journal boundaries, and simultaneous executor exclusion. Trash cleanup checks the exact returned name and original device and inode. The permission check on this run prevented those native cases from executing. The standard suite still verified fixture Trash recovery, exclusive restore, and rollback.
+macOS denied the earlier read-only directory open of `~/.Trash` with `EPERM` (errno 1). The executor now opens Trash and each path component with `O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and checks private ownership and the device. It flushes the original identity before moving and flushes the exact path returned by Foundation before looking up that name with `fstatat`. Verification uses the device, inode, birth time and remaining top-level identity checks. Recovery uses the same lookup on a saved receipt. If the app stopped before the receipt was recorded, Activity shows **Find it in Trash (Put Back)** and keeps the move unresolved until the original item is seen again. Restore uses `renameatx_np` with `RENAME_EXCL` and the search descriptor.
+
+`MACPULSE_QUALIFY_TRASH=1 swift test --filter CleanNativeTrashTests` passed 1 of 1 in 20.68 seconds. The standard `swift test` passed 73 tests and skipped the opt-in native case. After enabling the two rules, `MACPULSE_QUALIFY_TRASH=1 swift test` passed **74 of 74 tests** in 36.17 seconds. The native run used generated files under `.build/clean-fixtures` and `~/Library/Caches/MacPulseCleanQualification/`. The pre-existing empty qualification cache folder was set to owner-only mode before the native run. The tests verified returned Trash paths, matching content hashes and inode identities, occupied destinations, replaced parents, missing Trash items, interruptions including one before the returned path reached the journal, and exclusion of competing executors. Generated Trash items were restored or removed using their exact returned names and original device and inode. Each test and release build used a MacPulse heavy-build reservation.
 
 ### Scope and decisions
 
@@ -117,9 +119,19 @@ Run the native qualification with `MACPULSE_QUALIFY_TRASH=1 swift test --filter 
 - The popover and larger window share Advanced tools and one session. Phase 2 uses the Clean executor and durable journal. Preference Undo and interrupted-intent reconciliation passed with a fixture preference store. Browser writes require a version-qualified offline adapter and exact consent. Live Finder and Dock writes, process control, and browser cleanup remain gated by their separate release checks.
 
 
-### Installed preview and real scan
+### Installed live scan
 
-The ad-hoc bundle was restarted through LaunchAgent and verified byte-for-byte at ~/Applications/MacPulse.app. An isolated instance of that installed bundle ran the normal Clean scan against the home Data volume and returned false from the native Trash access check. The app displayed **5.09 GB potentially reclaimable** across three idle Hub downloads. The estimate is an upper bound on allocated bytes. The installed Move to Trash control remains gated.
+`scripts/agent.sh restart` installed the signed release. Its executable matched the release build byte for byte, and launchd ran it from `~/Applications/MacPulse.app`. A separate invocation of that installed binary ran the normal read-only scan with a scratch journal. The scan visited **511,073 entries** and reported partial coverage due to its time budget and protected paths. The journal contains one scan request and one completion, with no staging directory.
+
+The results showed **5.6 GB potentially reclaimable** (5,604,765,696 allocated bytes) across five review rows. Three Hub downloads totaling **5.09 GB** had live selection controls. The two developer rows contributed about 515 MB to the estimate and required review without live selection. The published summary matched the aggregate, category bytes, coverage and review counts returned by `reclaimable_space`. A later scan in the running LaunchAgent published **5.09 GB** across the same three Hub downloads. Its developer review rows contributed zero to that estimate.
+
+The offscreen release capture shows the results and, alongside them, the normal review with one eligible row selected. The runtime Trash preflight passed and the same selection guard used by the view reported that **Move to Trash** was enabled. The action was never invoked during this scan. [Results and enabled Move to Trash](screens/final/live-enabled-dark.png)
+
+A second invocation of the installed binary used separate data for the idle measurement while the LaunchAgent was handling foreground scans. The popover and windows were closed at both endpoints, and the sampling interval was four seconds. Across 60.06 seconds, MacPulse used **0.42%** of one core, its sensor process used **0.22%**, and the combined average was **0.63%**. The proof processes exited after measurement.
+
+### Earlier preview scan
+
+The ad-hoc bundle was restarted through LaunchAgent and verified byte-for-byte at ~/Applications/MacPulse.app. An isolated instance of that installed bundle ran the normal Clean scan against the home Data volume and returned false from the native Trash access check. The app displayed **5.09 GB potentially reclaimable** across three idle Hub downloads. The estimate is an upper bound on allocated bytes. That build had its live Trash gate closed.
 
 | Category | Visible allocated bytes | Items to review | Held rows | Potentially reclaimable bytes |
 | --- | ---: | ---: | ---: | ---: |

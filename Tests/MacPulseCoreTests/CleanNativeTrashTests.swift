@@ -13,9 +13,8 @@ final class CleanNativeTrashTests: XCTestCase {
         let native = CleanTrash.system(home: home)
         // Never send a fixture to Trash unless the same process can verify and
         // recover it by descriptor. This preflight requests no permissions.
-        let trash = try CleanDirectory.open(native.root)
+        let trash = try CleanDirectory.open(native.root, searchOnly: true)
         try trash.requirePrivate()
-        _ = try trash.names(limit: 20_000)
         let cache = try CleanDirectory.open(home.appendingPathComponent("Library/Caches"))
             .makeDirectory("MacPulseCleanQualification", allowExisting: true)
         try cache.requirePrivate()
@@ -28,6 +27,7 @@ final class CleanNativeTrashTests: XCTestCase {
             guard trashIdentity.inode.device == identity.inode.device else { throw CleanFailure.wrongVolume }
             try await roundTrip(fixture, native: native)
             try await interrupted(fixture, native: native)
+            try await lostReceipt(fixture, native: native)
             try await competing(fixture, native: native)
         }
     }
@@ -48,7 +48,7 @@ final class CleanNativeTrashTests: XCTestCase {
             let hash = try checksum(payload)
             let selection = try fixture.reviewed([fixture.row([object])])
             let result = try await executor.move(selection)
-            XCTAssertEqual(result.moved, 1)
+            XCTAssertEqual(result.moved, 1, result.messages.joined(separator: "\n"))
             let moved = try XCTUnwrap(receipts.latest)
             let movedPayload = suffix.isEmpty ? moved.url : moved.url.appendingPathComponent(suffix)
             XCTAssertEqual(try checksum(movedPayload), hash)
@@ -72,7 +72,7 @@ final class CleanNativeTrashTests: XCTestCase {
             }
 
             let restored = try await executor.restore(transaction: result.id)
-            XCTAssertEqual(restored.restored, 1)
+            XCTAssertEqual(restored.restored, 1, restored.messages.joined(separator: "\n"))
             XCTAssertEqual(try identity(object.location.url).inode, object.stamp.identity.inode)
             XCTAssertEqual(try checksum(payload), hash)
             XCTAssertFalse(FileManager.default.fileExists(atPath: moved.url.path))
@@ -80,7 +80,7 @@ final class CleanNativeTrashTests: XCTestCase {
 
         let absent = try fixture.object(log)
         let result = try await executor.move(fixture.reviewed([fixture.row([absent])]))
-        XCTAssertEqual(result.moved, 1)
+        XCTAssertEqual(result.moved, 1, result.messages.joined(separator: "\n"))
         let exact = try XCTUnwrap(receipts.latest)
         try exact.remove(in: native.root)
         let missing = try await executor.restore(transaction: result.id)
@@ -117,6 +117,36 @@ final class CleanNativeTrashTests: XCTestCase {
         }
     }
 
+    private func lostReceipt(_ fixture: CleanFixture, native: CleanTrash) async throws {
+        let path = "Library/Logs/com.example.interrupt/\(UUID().uuidString).log.1"
+        let original = try fixture.file(path)
+        let object = try fixture.object(path)
+        let selection = try fixture.reviewed([fixture.row([object])])
+        let receipts = NativeTrashReceipts()
+        defer { receipts.removeGenerated(in: native.root) }
+        let crash = executor(fixture, native: native, receipts: receipts, loseReceipt: true)
+        do {
+            _ = try await crash.move(selection)
+            XCTFail("The interruption before the receipt was not reached.")
+        } catch is CleanExecutor.Interrupted {}
+
+        let restarted = executor(fixture, native: native, receipts: receipts)
+        try await restarted.recoverIfNeeded()
+        let activity = try XCTUnwrap(CleanRecords(directory: fixture.support).activity()
+            .first { $0.name == object.location.name })
+        XCTAssertFalse(activity.canRestore)
+        XCTAssertEqual(activity.detail, "Find it in Trash (Put Back).")
+        let restore = try await restarted.restore(item: activity.id)
+        XCTAssertEqual(restore.refused, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
+
+        let receipt = try XCTUnwrap(receipts.latest)
+        XCTAssertEqual(try identity(receipt.url).inode, object.stamp.identity.inode)
+        try FileManager.default.moveItem(at: receipt.url, to: original)
+        try await restarted.recoverIfNeeded()
+        XCTAssertFalse(try CleanRecords(directory: fixture.support).activity().contains { $0.id == activity.id })
+    }
+
     private func competing(_ fixture: CleanFixture, native: CleanTrash) async throws {
         let path = "Library/Logs/com.example.concurrent/\(UUID().uuidString).log.1"
         let original = try fixture.file(path)
@@ -142,25 +172,27 @@ final class CleanNativeTrashTests: XCTestCase {
         } catch CleanFailure.locked {}
         proceed.signal()
         let result = try await run.value
-        XCTAssertEqual(result.moved, 1)
+        XCTAssertEqual(result.moved, 1, result.messages.joined(separator: "\n"))
         let restore = try await contender.restore(transaction: result.id)
         XCTAssertEqual(restore.restored, 1)
         XCTAssertEqual(try identity(original).inode, object.stamp.identity.inode)
     }
 
     private func executor(_ fixture: CleanFixture, native: CleanTrash, receipts: NativeTrashReceipts,
+                          loseReceipt: Bool = false,
                           checkpoint: (@Sendable (CleanExecutor.Checkpoint) throws -> Void)? = nil) -> CleanExecutor {
         CleanExecutor(directory: fixture.support, home: fixture.root, trash: .init(root: native.root) { source in
             let original = try identity(source)
             let returned = try native.move(source)
             receipts.record(.init(url: returned, inode: original.inode))
+            if loseReceipt { throw CleanExecutor.Interrupted() }
             return returned
         }, checkpoint: checkpoint, validation: { _ in })
     }
 }
 
 private func identity(_ url: URL) throws -> CleanPathIdentity {
-    try CleanDirectory.open(url.deletingLastPathComponent()).identity(url.lastPathComponent)
+    try CleanDirectory.open(url.deletingLastPathComponent(), searchOnly: true).identity(url.lastPathComponent)
 }
 
 private func checksum(_ url: URL) throws -> SHA256.Digest {
@@ -174,9 +206,8 @@ private final class NativeTrashReceipts: @unchecked Sendable {
 
         func remove(in root: URL) throws {
             guard url.deletingLastPathComponent().path == root.path else { throw CleanFailure.forbidden }
-            let parent = try CleanDirectory.open(root)
+            let parent = try CleanDirectory.open(root, searchOnly: true)
             guard try parent.has(url.lastPathComponent) else { return }
-            try parent.requireExactName(url.lastPathComponent)
             guard try parent.identity(url.lastPathComponent).inode == inode else { throw CleanFailure.changed }
             try FileManager.default.removeItem(at: url)
         }

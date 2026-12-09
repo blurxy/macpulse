@@ -57,7 +57,7 @@ final class CleanExecutorTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "fixture")
     }
 
-    func testRecoveryFindsUnrecordedTrashResultByInode() async throws {
+    func testRecoveryLeavesUnrecordedTrashResultForPutBack() async throws {
         let fixture = try CleanFixture()
         let url = try fixture.file(log)
         let reviewed = try fixture.reviewed([fixture.row([fixture.object(log)])])
@@ -69,9 +69,19 @@ final class CleanExecutorTests: XCTestCase {
         XCTAssertEqual(result.failed, 1)
         let nextRun = fixture.executor()
         try await nextRun.recoverIfNeeded()
+        let activity = try XCTUnwrap(CleanRecords(directory: fixture.support).activity()
+            .first { $0.transaction == result.id })
+        XCTAssertFalse(activity.canRestore)
+        XCTAssertEqual(activity.detail, "Find it in Trash (Put Back).")
         let restore = try await nextRun.restore(transaction: result.id)
-        XCTAssertEqual(restore.restored, 1)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(restore.refused, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        // Simulate Finder's Put Back and verify the same source identity clears recovery.
+        let target = fixture.trash.appendingPathComponent("returned-output.log.1")
+        try FileManager.default.moveItem(at: target, to: url)
+        try await nextRun.recoverIfNeeded()
+        XCTAssertFalse(try CleanRecords(directory: fixture.support).activity().contains { $0.id == activity.id })
     }
 
     func testGroupRollsBackCompletedObjectWhenLaterMoveFails() async throws {
