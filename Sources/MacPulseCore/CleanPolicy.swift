@@ -194,13 +194,16 @@ struct CleanPolicy: Sendable {
     }
 
     func inspect(_ location: CleanLocation, rule: CleanRuleID, owner: String,
-                 deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 4) throws -> CleanReviewedObject {
+                 deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 4,
+                 commands: CleanCommandRunner = .system) throws -> CleanReviewedObject {
         let parent = try reviewedParent(location, rule: rule, exact: true)
         let identity = try parent.identity()
         guard identity.uid == getuid(), identity.mode & 0o200 != 0, identity.mode & 0o022 == 0 else {
             throw CleanFailure.notOwned
         }
-        let stamp = try tree(parent: parent, name: location.name, original: location.url, rule: rule, deadline: deadline)
+        let stamp = try tree(parent: parent, name: location.name, original: location.url, rule: rule, deadline: deadline) {
+            try $0.verify(in: location, commands: commands, deadline: deadline)
+        }
         return .init(rule: rule, location: location, parent: identity, stamp: stamp, owner: owner)
     }
 
@@ -217,13 +220,14 @@ struct CleanPolicy: Sendable {
         }
     }
 
-    func revalidate(_ object: CleanReviewedObject) throws {
-        let fresh = try inspect(object.location, rule: object.rule, owner: object.owner)
+    func revalidate(_ object: CleanReviewedObject, commands: CleanCommandRunner = .system) throws {
+        let fresh = try inspect(object.location, rule: object.rule, owner: object.owner, commands: commands)
         guard fresh.stamp == object.stamp, fresh.parent.sameObject(as: object.parent) else { throw CleanFailure.changed }
     }
 
     func tree(parent: CleanDirectory, name: String, original: URL, rule: CleanRuleID,
-              deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 4) throws -> CleanTreeStamp {
+              deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 4,
+              verifyPackage: ((CleanWorktreePackageRepository) throws -> Void)? = nil) throws -> CleanTreeStamp {
         let first = try parent.identity(name)
         let isHub = rule == .huggingFace
         guard (!(isHub || rule == .worktreeBuild) || first.isDirectory),
@@ -236,15 +240,18 @@ struct CleanPolicy: Sendable {
         encoder.outputFormatting = [.sortedKeys]
         var hardlinks = Set<CleanInode>()
 
-        func read(_ parent: CleanDirectory, _ name: String, _ relative: [String], _ depth: Int) throws {
+        func read(_ parent: CleanDirectory, _ name: String, _ relative: [String], _ depth: Int,
+                  checkoutMetadataIndex: Int? = nil) throws {
             if count % 256 == 0 {
                 try Task.checkCancellation()
                 guard ProcessInfo.processInfo.systemUptime < deadline else { throw CleanFailure.incomplete }
             }
             count += 1
             guard count <= 60_000, depth <= 48 else { throw CleanFailure.incomplete }
-            let url = relative.reduce(original) { $0.appendingPathComponent($1) }
-            guard !CleanBoundary.protected(url, home: home) else { throw CleanFailure.forbidden }
+            let boundaryPath = relative.enumerated().reduce(original) { url, entry in
+                entry.offset == checkoutMetadataIndex ? url : url.appendingPathComponent(entry.element)
+            }
+            guard !CleanBoundary.protected(boundaryPath, home: home) else { throw CleanFailure.forbidden }
             let info = try parent.identity(name)
             guard info.inode.device == device else { throw CleanFailure.wrongVolume }
             guard info.uid == getuid(), info.mode & 0o022 == 0 || info.isLink else { throw CleanFailure.notOwned }
@@ -290,12 +297,23 @@ struct CleanPolicy: Sendable {
             }
             guard info.isDirectory else { return }
             let child = try parent.directory(name)
-            guard try child.identity() == info, !(try CleanBoundary.gitMetadata(in: child)) else {
-                throw CleanFailure.forbidden
+            guard try child.identity() == info else { throw CleanFailure.forbidden }
+            var hasCheckoutMetadata = false
+            if checkoutMetadataIndex == relative.count - 1 {
+                // The checkout's .git directory owns HEAD, objects and refs.
+                guard try !child.has(".git") else { throw CleanWorktreePackageRepository.Failure.unexpected }
+            } else if try CleanBoundary.gitMetadata(in: child) {
+                guard rule == .worktreeBuild else { throw CleanFailure.forbidden }
+                let repository = try CleanWorktreePackageRepository(relative: relative, directory: child)
+                try verifyPackage?(repository)
+                hasCheckoutMetadata = repository.isCheckout
             }
             let children = try child.names(limit: 60_000 - count).sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
             guard Set(children.map(CleanBoundary.key)).count == children.count else { throw CleanFailure.forbidden }
-            for component in children { try read(child, component, relative + [component], depth + 1) }
+            for component in children {
+                let metadataIndex = hasCheckoutMetadata && component == ".git" ? relative.count : checkoutMetadataIndex
+                try read(child, component, relative + [component], depth + 1, checkoutMetadataIndex: metadataIndex)
+            }
             guard try child.identity() == info, try parent.identity(name) == info else { throw CleanFailure.changed }
         }
 

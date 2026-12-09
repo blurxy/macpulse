@@ -468,6 +468,7 @@ public actor CleanExecutor {
 
     private static func safeMessage(_ error: Error) -> String {
         if let clean = error as? CleanFailure { return clean.localizedDescription }
+        if let repository = error as? CleanWorktreePackageRepository.Failure { return repository.localizedDescription }
         if error is CancellationError { return "Stopped before the next item." }
         return "macOS could not verify the operation."
     }

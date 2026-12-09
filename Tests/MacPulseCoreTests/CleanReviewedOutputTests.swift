@@ -166,6 +166,149 @@ final class CleanReviewedOutputTests: XCTestCase {
         XCTAssertTrue(try row(at: build, in: scanWithRepo).evidence.contains("could not verify"))
     }
 
+    func testWorktreeAllowsSwiftPMCheckoutsAndBareMirrorsThroughMoveAndRestore() async throws {
+        let fixture = try CleanFixture()
+        let build = try makeWorktree(fixture)
+        let packages = worktree + "/.build"
+        let checkout = try clonePackage(fixture, at: packages + "/checkouts/dependency")
+        let mirror = try clonePackage(fixture, at: packages + "/repositories/dependency-1234abcd", bare: true)
+        try writeWorkspaceState(fixture, at: packages)
+        try age(build)
+
+        let reviewed = try await scan(fixture)
+        let item = try row(at: build, in: reviewed)
+        XCTAssertEqual(item.risk, .safe)
+        let object = try XCTUnwrap(item.objects.first)
+        XCTAssertNoThrow(try catalog(fixture).recheck(object))
+        let executor = fixture.executor()
+        let moved = try await executor.move(fixture.reviewed([item]))
+        XCTAssertEqual(moved.moved, 1, moved.messages.joined(separator: "\n"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: build.path))
+        let restored = try await executor.restore(transaction: moved.id)
+        XCTAssertEqual(restored.restored, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: checkout.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mirror.path))
+    }
+
+    func testWorktreeAllowsXcodeSourcePackagesCheckoutsAndMirrors() async throws {
+        let fixture = try CleanFixture()
+        _ = try makeWorktree(fixture)
+        let packages = worktree + "/build/Derived/Project/SourcePackages"
+        _ = try clonePackage(fixture, at: packages + "/checkouts/dependency")
+        _ = try clonePackage(fixture, at: packages + "/repositories/dependency-1234abcd", bare: true)
+        try writeWorkspaceState(fixture, at: packages)
+        let build = fixture.root.appendingPathComponent(worktree + "/build")
+        try age(build)
+
+        let reviewed = try await scan(fixture)
+        XCTAssertEqual(try row(at: build, in: reviewed).risk, .safe)
+    }
+
+    func testWorktreeKeepsUnlistedOrDirtyPackageCheckoutsAndRechecksAtMove() async throws {
+        let fixture = try CleanFixture()
+        let build = try makeWorktree(fixture)
+        let packages = worktree + "/.build"
+        _ = try clonePackage(fixture, at: packages + "/checkouts/dependency")
+        try writeWorkspaceState(fixture, at: packages, subpath: "other-dependency")
+        try age(build)
+
+        var reviewed = try await scan(fixture)
+        var item = try row(at: build, in: reviewed)
+        XCTAssertEqual(item.risk, .keep)
+        XCTAssertTrue(item.evidence.contains("missing from the workspace state"))
+
+        try writeWorkspaceState(fixture, at: packages)
+        reviewed = try await scan(fixture)
+        let clean = try row(at: build, in: reviewed)
+        XCTAssertEqual(clean.risk, .safe)
+        _ = try fixture.file(packages + "/checkouts/dependency/local.txt", "untracked change")
+        reviewed = try await scan(fixture)
+        item = try row(at: build, in: reviewed)
+        XCTAssertEqual(item.risk, .keep)
+        XCTAssertEqual(item.evidence, "A package checkout in this build folder has local changes.")
+
+        let executor = fixture.executor()
+        let attempted = try await executor.move(fixture.reviewed([clean]))
+        XCTAssertEqual(attempted.moved, 0)
+        XCTAssertEqual(attempted.failed, 1)
+        XCTAssertTrue(attempted.messages.contains { $0.contains(item.evidence) })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: build.path))
+    }
+
+    func testWorktreeKeepsBareMirrorWithoutReadableWorkspaceState() async throws {
+        let fixture = try CleanFixture()
+        let build = try makeWorktree(fixture)
+        let packages = worktree + "/.build"
+        _ = try clonePackage(fixture, at: packages + "/repositories/dependency-1234abcd", bare: true)
+        try age(build)
+
+        var reviewed = try await scan(fixture)
+        var item = try row(at: build, in: reviewed)
+        XCTAssertEqual(item.risk, .keep)
+        XCTAssertTrue(item.evidence.contains("could not read the package workspace state"))
+
+        _ = try fixture.file(packages + "/workspace-state.json", #"{"object":{"dependencies":{}}}"#)
+        try age(build)
+        reviewed = try await scan(fixture)
+        item = try row(at: build, in: reviewed)
+        XCTAssertEqual(item.risk, .keep)
+        XCTAssertTrue(item.evidence.contains("could not read the package workspace state"))
+    }
+
+    func testWorktreeKeepsNonBareRepositoryUnderMirrors() async throws {
+        let fixture = try CleanFixture()
+        let build = try makeWorktree(fixture)
+        let packages = worktree + "/.build"
+        _ = try clonePackage(fixture, at: packages + "/repositories/dependency-1234abcd")
+        try writeWorkspaceState(fixture, at: packages)
+        try age(build)
+
+        let reviewed = try await scan(fixture)
+        let item = try row(at: build, in: reviewed)
+        XCTAssertEqual(item.risk, .keep)
+        XCTAssertTrue(item.evidence.contains("verify that a package repository is a bare mirror"))
+    }
+
+    func testWorktreeKeepsPackageCheckoutWhenGitStatusFailsOrTimesOut() async throws {
+        let fixture = try CleanFixture()
+        let build = try makeWorktree(fixture)
+        let packages = worktree + "/.build"
+        let checkout = try clonePackage(fixture, at: packages + "/checkouts/dependency")
+        try writeWorkspaceState(fixture, at: packages)
+        try age(build)
+
+        for result in [CleanCommandResult(status: 128), .init(status: nil, timedOut: true)] {
+            let baseline = commands(fixture)
+            let checkoutPath = checkout.path
+            let runner = CleanCommandRunner { program, arguments, environment, timeout, limit in
+                if program == "/usr/bin/git", arguments.contains(checkoutPath), arguments.contains("--porcelain") {
+                    return result
+                }
+                return baseline(program, arguments, home: fixture.root, environment: environment,
+                                timeout: timeout, limit: limit)
+            }
+            let reviewed = try await CleanScanner(home: fixture.root, directory: fixture.support,
+                                                  commands: runner, environment: [:]).scan()
+            let item = try row(at: build, in: reviewed)
+            XCTAssertEqual(item.risk, .keep)
+            XCTAssertTrue(item.evidence.contains("could not check a package checkout for local changes"))
+        }
+    }
+
+    private func clonePackage(_ fixture: CleanFixture, at path: String, bare: Bool = false) throws -> URL {
+        let root = fixture.root.appendingPathComponent(path)
+        try fixture.mkdir(root.deletingLastPathComponent())
+        let source = fixture.root.appendingPathComponent("repository")
+        let options = bare ? ["--mirror", "--no-local"] : ["--no-local"]
+        try git(fixture, ["clone"] + options + [source.path, root.path])
+        return root
+    }
+
+    private func writeWorkspaceState(_ fixture: CleanFixture, at path: String, subpath: String = "dependency") throws {
+        _ = try fixture.file(path + "/workspace-state.json",
+            #"{"version":7,"object":{"dependencies":[{"subpath":"\#(subpath)"}]}}"#)
+    }
+
     private func age(_ url: URL) throws {
         try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
     }

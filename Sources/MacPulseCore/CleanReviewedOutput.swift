@@ -103,16 +103,27 @@ struct CleanWorktreeBuilds {
                     let worktreeReason = keepReason(for: worktree, workingDirectories: workingDirectories, deadline: deadline)
                     for (build, info) in builds {
                         let title = "Worktree build · " + worktree.name + "/" + build.name
-                        let reason = worktreeReason ?? keepReason(forBuild: build, identity: info, deadline: deadline)
-                        if reason == nil, let candidate = catalog.candidate(build, rule: .worktreeBuild, owner: owner,
-                            title: title, evidence: "Older build output from a clean Git worktree.",
-                            effect: "It is regenerated the next time the project builds.", deadline: deadline),
-                           candidate.objects.first?.stamp.identity == info {
-                            rows.append(candidate)
+                        let reason: String
+                        if let keep = worktreeReason ?? keepReason(forBuild: build, identity: info, deadline: deadline) {
+                            reason = keep
                         } else {
-                            rows.append(.kept(category: .developer, title: title, owner: owner, url: build.url, size: info.size,
-                                evidence: reason ?? "Clean could not verify the build folder contents."))
+                            do {
+                                let object = try catalog.policy.inspect(build, rule: .worktreeBuild, owner: owner,
+                                                                        deadline: deadline, commands: catalog.commands)
+                                guard object.stamp.identity == info else { throw CleanFailure.changed }
+                                rows.append(.init(category: .developer, title: title, owner: owner, url: build.url,
+                                    size: object.stamp.size, modified: info.modified, risk: .safe,
+                                    evidence: "Older build output from a clean Git worktree.",
+                                    effect: "It is regenerated the next time the project builds.", objects: [object]))
+                                continue
+                            } catch let failure as CleanWorktreePackageRepository.Failure {
+                                reason = failure.localizedDescription
+                            } catch {
+                                reason = "Clean could not verify the build folder contents."
+                            }
                         }
+                        rows.append(.kept(category: .developer, title: title, owner: owner, url: build.url, size: info.size,
+                            evidence: reason))
                     }
                 }
             }
@@ -135,11 +146,12 @@ struct CleanWorktreeBuilds {
         guard !CleanBoundary.protected(worktree.url, home: catalog.home),
               let parent = try? CleanDirectory.open(worktree.url), let git = try? parent.identity(".git"),
               git.isDirectory || git.isFile,
-              let top = gitCommand(["rev-parse", "--show-toplevel"], in: worktree, deadline: deadline),
+              let top = gitCommand(["rev-parse", "--show-toplevel"],
+                                   in: worktree, commands: catalog.commands, deadline: deadline),
               top.succeeded, top.text == worktree.url.path + "\n"
         else { return "Clean could not verify this Git worktree." }
         guard let status = gitCommand(["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"],
-                                      in: worktree, deadline: deadline), status.succeeded
+                                      in: worktree, commands: catalog.commands, deadline: deadline), status.succeeded
         else { return "Clean could not check this worktree for changes." }
         guard status.output.isEmpty else { return "This worktree has uncommitted changes." }
         guard let workingDirectories else { return "Clean could not check for active builds." }
@@ -152,7 +164,8 @@ struct CleanWorktreeBuilds {
     private func keepReason(forBuild build: CleanLocation, identity: CleanPathIdentity, deadline: TimeInterval) -> String? {
         guard identity.isDirectory else { return "Clean could not verify this build folder." }
         let worktree = CleanLocation(root: build.root, Array(build.components.dropLast()))
-        guard let tracked = gitCommand(["ls-files", "-z", "--", build.name], in: worktree, deadline: deadline), tracked.succeeded
+        guard let tracked = gitCommand(["ls-files", "-z", "--", build.name], in: worktree,
+                                       commands: catalog.commands, deadline: deadline), tracked.succeeded
         else { return "Clean could not check the build folder for tracked files." }
         guard tracked.output.isEmpty else { return "Git tracks files in this build folder." }
         guard Date().timeIntervalSince(identity.modified) >= 86_400 else {
@@ -163,13 +176,6 @@ struct CleanWorktreeBuilds {
         case .open: return "A process has files open in this build folder."
         case .unavailable: return "Clean could not check whether files in this build folder are open."
         }
-    }
-
-    private func gitCommand(_ arguments: [String], in worktree: CleanLocation, deadline: TimeInterval) -> CleanCommandResult? {
-        let budget = min(2, deadline - ProcessInfo.processInfo.systemUptime)
-        guard budget > 0 else { return nil }
-        return catalog.commands("/usr/bin/git", ["-C", worktree.url.path, "-c", "core.fsmonitor=false",
-                                "-c", "core.hooksPath=/dev/null"] + arguments, home: catalog.home, timeout: budget, limit: 262_144)
     }
 
     private func buildWorkingDirectories(deadline: TimeInterval) -> [URL]? {
@@ -200,4 +206,86 @@ struct CleanWorktreeBuilds {
         }
         return !awaitingPath && !directories.isEmpty ? directories : nil
     }
+}
+
+struct CleanWorktreePackageRepository {
+    enum Failure: LocalizedError {
+        case unexpected, workspaceState, unknownCheckout, checkoutCheck, dirtyCheckout, mirrorCheck
+
+        var errorDescription: String? {
+            switch self {
+            case .unexpected: return "Clean could not verify a nested Git repository in this build folder."
+            case .workspaceState: return "Clean could not read the package workspace state for this build folder."
+            case .unknownCheckout: return "A package checkout is missing from the workspace state."
+            case .checkoutCheck: return "Clean could not check a package checkout for local changes."
+            case .dirtyCheckout: return "A package checkout in this build folder has local changes."
+            case .mirrorCheck: return "Clean could not verify that a package repository is a bare mirror."
+            }
+        }
+    }
+
+    private struct WorkspaceState: Decodable {
+        struct Workspace: Decodable {
+            struct Dependency: Decodable { let subpath: String }
+            let dependencies: [Dependency]
+        }
+        let object: Workspace
+    }
+
+    private let relative: [String]
+    let isCheckout: Bool
+
+    init(relative: [String], directory: CleanDirectory) throws {
+        guard relative.count >= 2 else { throw Failure.unexpected }
+        let packagePath = relative.dropLast(2)
+        guard packagePath.isEmpty || packagePath.last == "SourcePackages" else { throw Failure.unexpected }
+        switch relative[relative.count - 2] {
+        case "checkouts":
+            guard let metadata = try? directory.identity(".git"), metadata.isDirectory || metadata.isFile else {
+                throw Failure.unexpected
+            }
+            isCheckout = true
+        case "repositories":
+            guard try !directory.has(".git") else { throw Failure.mirrorCheck }
+            isCheckout = false
+        default:
+            throw Failure.unexpected
+        }
+        self.relative = relative
+    }
+
+    func verify(in build: CleanLocation, commands: CleanCommandRunner, deadline: TimeInterval) throws {
+        let package = CleanLocation(root: build.root, build.components + relative.dropLast(2))
+        guard let directory = try? CleanDirectory.open(package.url),
+              let data = try? directory.smallFile("workspace-state.json", limit: 1_048_576),
+              let state = try? JSONDecoder().decode(WorkspaceState.self, from: data)
+        else { throw Failure.workspaceState }
+
+        let repository = CleanLocation(root: build.root, build.components + relative)
+        if !isCheckout {
+            guard let result = gitCommand(["rev-parse", "--is-bare-repository"], in: repository,
+                                          commands: commands, deadline: deadline),
+                  result.succeeded, result.text == "true\n" else { throw Failure.mirrorCheck }
+        } else {
+            guard state.object.dependencies.contains(where: { $0.subpath == repository.name }) else {
+                throw Failure.unknownCheckout
+            }
+            guard let top = gitCommand(["rev-parse", "--show-toplevel"], in: repository,
+                                       commands: commands, deadline: deadline),
+                  top.succeeded, top.text == repository.url.path + "\n",
+                  let status = gitCommand(["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"],
+                                          in: repository, commands: commands, deadline: deadline),
+                  status.succeeded
+            else { throw Failure.checkoutCheck }
+            guard status.output.isEmpty else { throw Failure.dirtyCheckout }
+        }
+    }
+}
+
+private func gitCommand(_ arguments: [String], in repository: CleanLocation,
+                        commands: CleanCommandRunner, deadline: TimeInterval) -> CleanCommandResult? {
+    let budget = min(2, deadline - ProcessInfo.processInfo.systemUptime)
+    guard budget > 0 else { return nil }
+    return commands("/usr/bin/git", ["-C", repository.url.path, "-c", "core.fsmonitor=false",
+                            "-c", "core.hooksPath=/dev/null"] + arguments, home: repository.root, timeout: budget, limit: 262_144)
 }

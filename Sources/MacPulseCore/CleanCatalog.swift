@@ -225,7 +225,7 @@ struct CleanCatalog: Sendable {
     }
 
     func recheck(_ object: CleanReviewedObject) throws {
-        try policy.revalidate(object)
+        try policy.revalidate(object, commands: commands)
         let state = context()
         switch object.rule {
         case .cacheLeaf, .browserAutomation, .derivedData, .largeFile:
