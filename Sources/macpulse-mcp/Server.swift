@@ -65,7 +65,13 @@ actor AgentTools {
         tool("release_slot", "Release a slot using its hold ID.", properties: [
             "hold_id": ["type": "string"]
         ], required: ["hold_id"]),
-        tool("slot_status", "List current holders, reasons, and seconds remaining.")
+        tool("slot_status", "List current holders, reasons, and seconds remaining."),
+        Tool(name: "clean_review", description: "Read aggregate observations already published by the MacPulse Clean app.",
+             inputSchema: ["type": "object", "properties": [
+                "area": ["type": "string", "enum": .array(CleanPhase2Summary.Area.allCases.map { .string($0.rawValue) })],
+                "max_age_seconds": ["type": "integer", "minimum": 30, "maximum": 86400, "default": 1800]
+             ], "required": ["area"], "additionalProperties": false],
+             annotations: .init(readOnlyHint: true, idempotentHint: true, openWorldHint: false))
     ]
 
     private static func tool(_ name: String, _ description: String, properties: [String: Value] = [:],
@@ -81,6 +87,7 @@ actor AgentTools {
             let args = request.arguments ?? [:]
             let output: Value
             switch request.name {
+            case "clean_review": output = try cleanReview(args)
             case "mac_status": output = try await macStatus()
             case "check_offload": output = try await checkOffload()
             case "why_hot": output = try whyHot(args)
@@ -102,6 +109,34 @@ actor AgentTools {
         } catch {
             return .init(content: [.text(text: error.localizedDescription, annotations: nil, _meta: nil)], isError: true)
         }
+    }
+
+    private func cleanReview(_ args: [String: Value]) throws -> Value {
+        guard Set(args.keys).isSubset(of: ["area", "max_age_seconds"]),
+              let area = args["area"]?.stringValue.flatMap(CleanPhase2Summary.Area.init(rawValue:)) else {
+            throw ToolError("Supply a supported review area and optional max_age_seconds.")
+        }
+        let maxAge: Int
+        if let supplied = args["max_age_seconds"] {
+            guard case .int(let integer) = supplied, (30...86_400).contains(integer) else {
+                throw ToolError("max_age_seconds must be an integer from 30 through 86400.")
+            }
+            maxAge = integer
+        } else {
+            maxAge = 1_800
+        }
+        let result = CleanPhase2Summary.read(area, in: directory, maxAge: maxAge)
+        let observation = result.observation
+        return [
+            "schema_version": .int(CleanPhase2Summary.schemaVersion), "area": .string(area.rawValue),
+            "status": .string(result.status.rawValue), "age_seconds": result.ageSeconds.map(Value.int) ?? .null,
+            "observed_at": observation.map { iso($0.observedAt) } ?? .null,
+            "coverage": observation.map { .string($0.coverage.rawValue) } ?? .null,
+            "reviewed_count": observation.map { .int($0.reviewedCount) } ?? .null,
+            "flagged_count": observation?.flaggedCount.map(Value.int) ?? .null,
+            "pressure_level": observation?.pressureLevel.map(Value.int) ?? .null,
+            "guidance": observation == nil ? "Open the relevant review in MacPulse Clean." : .null
+        ]
     }
 
     private func claim(_ args: [String: Value]) async throws -> Value {
