@@ -7,11 +7,18 @@ final class CleanFixture: @unchecked Sendable {
     let support: URL
     let trash: URL
 
-    init() throws {
+    init(under base: URL? = nil) throws {
         let package = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        root = package.appendingPathComponent(".build/clean-fixtures", isDirectory: true)
-            .appendingPathComponent("clean-test-" + UUID().uuidString, isDirectory: true)
+        let scratch = base ?? package.appendingPathComponent(".build/clean-fixtures", isDirectory: true)
+        if base == nil {
+            try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        let parent = try CleanDirectory.open(scratch)
+        let name = "clean-test-" + UUID().uuidString
+        _ = try parent.makeDirectory(name)
+        root = scratch.appendingPathComponent(name, isDirectory: true)
         support = root.appendingPathComponent("Support", isDirectory: true)
         trash = root.appendingPathComponent("Fixture Trash", isDirectory: true)
         try mkdir(support)
@@ -29,6 +36,18 @@ final class CleanFixture: @unchecked Sendable {
         try mkdir(url.deletingLastPathComponent())
         try Data(text.utf8).write(to: url)
         return url
+    }
+
+    func hubRepository(_ path: String) throws -> URL {
+        let blob = String(repeating: "b", count: 64)
+        let revision = String(repeating: "a", count: 40)
+        let payload = try file(path + "/blobs/" + blob, "generated model")
+        _ = try file(path + "/refs/main", revision)
+        let snapshot = root.appendingPathComponent(path + "/snapshots/" + revision)
+        try mkdir(snapshot)
+        try FileManager.default.createSymbolicLink(atPath: snapshot.appendingPathComponent("weights").path,
+                                                   withDestinationPath: "../../blobs/" + blob)
+        return payload
     }
 
     func object(_ path: String, rule: CleanRuleID = .appLog) throws -> CleanReviewedObject {
@@ -60,6 +79,8 @@ final class CleanFixture: @unchecked Sendable {
 
     func commands(active: String? = nil) -> CleanCommandRunner {
         CleanCommandRunner { program, _, _, _, _ in
+            if program == "/usr/sbin/lsof" { return .init(status: 1) }
+            if program == "/usr/bin/curl" { return .init(status: 7) }
             guard program == "/bin/ps" else { return .init(status: nil) }
             return .init(status: 0, output: Data(active.map { "\(getuid()) \($0)\n" }.map { $0.utf8 } ??
                 "\(getuid()) /usr/bin/true\n".utf8))

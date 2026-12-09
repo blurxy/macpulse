@@ -49,6 +49,7 @@ public enum CleanPhase2JournalOutcome: Sendable {
 /// All calls occur inside the Phase 1 executor's mutation lock. Intent must reach
 /// durable storage before returning, including the pre-action recovery details.
 public protocol CleanPhase2Journal: Sendable {
+    func reconcilePreference(_ key: CleanPreferenceKey, observed: CleanPreferenceValue) throws
     func recordIntent(_ intent: CleanPhase2Mutation, recovery: CleanPhase2Undo?) throws -> UUID
     func recordOutcome(_ outcome: CleanPhase2JournalOutcome, for action: UUID) throws
 }
@@ -59,6 +60,10 @@ public protocol CleanPhase2Journal: Sendable {
 public protocol CleanPhase2Executor: Sendable {
     func execute(_ operation: @escaping @Sendable (any CleanPhase2Journal) throws -> CleanPhase2ActionResult)
         async throws -> CleanPhase2ActionResult
+}
+
+public extension CleanPhase2Journal {
+    func reconcilePreference(_ key: CleanPreferenceKey, observed: CleanPreferenceValue) throws {}
 }
 
 extension CleanPhase2Journal {

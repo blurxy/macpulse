@@ -63,11 +63,11 @@ final class StatusPill: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let content else { return }
         let foreground: NSColor = content.hot ? .white : .labelColor
-        let background = content.hot ? NSColor.systemRed.blended(withFraction: 0.27, of: .black) ?? .systemRed
-            : foreground.withAlphaComponent(isOpen ? 0.18 : 0.075)
+        let background = content.hot ? Palette.hotPill
+            : foreground.withAlphaComponent(isOpen ? 0.18 : Palette.pillFill)
         let pill = bounds.insetBy(dx: 1, dy: max(1, (bounds.height - 20) / 2))
         background.setFill()
-        NSBezierPath(roundedRect: pill, xRadius: 7, yRadius: 7).fill()
+        NSBezierPath(roundedRect: pill, xRadius: PanelTheme.radius, yRadius: PanelTheme.radius).fill()
         var x = pill.minX + 7
         let center = pill.midY
         let series = content.trace
@@ -139,10 +139,10 @@ struct PillPreview: View {
                 }
             }
         }
-        .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+        .font(PanelTheme.labelStrong).monospacedDigit()
         .padding(.horizontal, 8).padding(.vertical, 4)
         .foregroundStyle(readings.hot ? Color.white : .primary)
-        .background(readings.hot ? Color.red : Palette.track, in: RoundedRectangle(cornerRadius: 7))
+        .background(readings.hot ? Color(nsColor: Palette.hotPill) : Palette.track, in: Capsule())
         .accessibilityElement(children: .ignore).accessibilityLabel(readings.accessibilityText)
     }
 }

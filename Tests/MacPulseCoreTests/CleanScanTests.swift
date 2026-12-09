@@ -55,6 +55,24 @@ final class CleanScanTests: XCTestCase {
         XCTAssertTrue(active.candidates.contains { $0.owner == "Ollama" && $0.evidence.contains("active") })
     }
 
+    func testCompleteHubDownloadRequiresClosedFilesAndNoGPUSlot() async throws {
+        let fixture = try CleanFixture()
+        let path = ".cache/huggingface/hub/models--example--fixture"
+        let payload = try fixture.hubRepository(path)
+        let scanner = CleanScanner(home: fixture.root, directory: fixture.support, environment: [:])
+        let idle = try await scanner.scan()
+        XCTAssertEqual(idle.candidates.filter(\.selectable).count, 1)
+
+        let handle = try FileHandle(forReadingFrom: payload)
+        let busy = try await scanner.scan()
+        try handle.close()
+        XCTAssertTrue(busy.candidates.contains { !$0.selectable && $0.evidence.contains("has this model open") })
+
+        _ = try SlotStore(directory: fixture.support).claim(kind: .gpuModel, reason: "Fixture", agent: "Test")
+        let held = try await scanner.scan()
+        XCTAssertTrue(held.candidates.contains { !$0.selectable && $0.evidence.contains("GPU workload") })
+    }
+
     func testCustomCacheRemainsReportOnly() async throws {
         let fixture = try CleanFixture()
         _ = try fixture.file("Alternate/models--example--fixture/local")

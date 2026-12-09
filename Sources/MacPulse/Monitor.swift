@@ -203,7 +203,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
                 self?.resizePanel()
             }, expand: { [weak self] in self?.showCleanWindow() }
         ))
-        popover.contentSize = NSSize(width: 380, height: panelHeight)
+        popover.contentSize = NSSize(width: PanelTheme.width, height: panelHeight)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         updateCadence()
     }
@@ -766,14 +766,14 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
 
     private var panelHeight: CGFloat {
         let available = (item.button?.window?.screen?.visibleFrame.height ?? 720) - 44
-        let desired = clean.panelActive ? 590 : measuredPanelHeight.map(ceil) ?? 590
+        let desired = clean.panelActive ? PanelTheme.height : measuredPanelHeight.map(ceil) ?? PanelTheme.height
         return min(desired, max(260, available))
     }
 
     private func resizePanel() {
         let height = panelHeight
         if abs(popover.contentSize.height - height) > 1 {
-            popover.contentSize = NSSize(width: 380, height: height)
+            popover.contentSize = NSSize(width: PanelTheme.width, height: height)
         }
     }
 

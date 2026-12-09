@@ -61,7 +61,7 @@ struct HeatDayStrip: View {
             HStack {
                 Text("00:00"); Spacer(); Text("06:00"); Spacer(); Text("12:00")
                 Spacer(); Text("18:00"); Spacer(); Text("24:00")
-            }.font(.system(size: 9)).foregroundStyle(.secondary).monospacedDigit()
+            }.font(PanelTheme.small).foregroundStyle(.secondary).monospacedDigit()
         }
     }
 
@@ -121,9 +121,10 @@ struct HistoryView: View {
                 }
             }.padding(18)
         }
-        .font(.system(size: 12)).monospacedDigit()
+        .font(PanelTheme.body).monospacedDigit()
         .frame(minWidth: 690, minHeight: 470)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Palette.chrome)
+        .tint(Palette.accent)
         .onAppear(perform: syncDay)
         .onChange(of: dashboard.replaySelection) { _, _ in syncDay() }
         .onChange(of: allEvents.map(\.id)) { _, _ in syncDay() }
@@ -153,7 +154,7 @@ struct HistoryView: View {
         return VStack(alignment: .leading, spacing: 11) {
             HStack(alignment: .firstTextBaseline) {
                 Text("At \((event.peakSample?.time ?? event.start).formatted(date: .omitted, time: .shortened)), \(cause.prefix(1).lowercased() + cause.dropFirst())")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(PanelTheme.title)
                 Spacer(minLength: 1)
                 Tag(label: "derived")
             }
@@ -181,7 +182,7 @@ struct HistoryView: View {
                             marker(index + 1)
                             Text(moment.time.formatted(date: .omitted, time: .shortened)).foregroundStyle(.secondary)
                             Text(moment.label)
-                        }.font(.system(size: 11))
+                        }.font(PanelTheme.label)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 VStack(alignment: .leading, spacing: 8) {
@@ -196,7 +197,7 @@ struct HistoryView: View {
 
     private func fact(_ text: String) -> some View {
         Text(text).font(.system(size: 10, weight: .medium)).lineLimit(1)
-            .padding(.horizontal, 6).padding(.vertical, 4).background(Palette.card, in: RoundedRectangle(cornerRadius: 5))
+            .padding(.horizontal, 6).padding(.vertical, 4).modifier(PanelCard())
     }
 
     private func chart(_ label: String, points: [TracePoint], threshold: Double,
@@ -217,13 +218,13 @@ struct HistoryView: View {
                     }
                 }
             }
-            .frame(height: 66).padding(4).background(Palette.card, in: RoundedRectangle(cornerRadius: 6))
+            .frame(height: 66).padding(4).modifier(PanelCard())
             if let first = points.first?.time, let last = points.last?.time {
                 HStack {
                     Text(first.formatted(date: .omitted, time: .shortened))
                     Spacer()
                     Text(last.formatted(date: .omitted, time: .shortened))
-                }.font(.system(size: 9)).foregroundStyle(.secondary)
+                }.font(PanelTheme.small).foregroundStyle(.secondary)
             }
         }
     }
@@ -260,14 +261,14 @@ struct HistoryView: View {
                             .accessibilityLabel("Process CPU energy rate")
                     }
                     Text("CPU \(number(cpu, suffix: "%")) · GPU share \(number(gpu, suffix: "%"))")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
-                }.padding(8).background(Palette.card, in: RoundedRectangle(cornerRadius: 7))
+                        .font(PanelTheme.detail).foregroundStyle(.secondary)
+                }.padding(8).modifier(PanelCard())
             }
             if let peak = event.peakSample {
                 Text("At peak · CPU \(number(peak.cpuPower, suffix: " W")) · GPU \(number(peak.gpuPower, suffix: " W")) · ANE \(number(peak.anePower, suffix: " W"))")
                 Text("Memory pressure \(number(peak.pressure.map(Double.init), suffix: "%")) · swap \(peak.swapBytes.map(bytes) ?? "—")")
             }
-        }.font(.system(size: 11))
+        }.font(PanelTheme.label)
     }
 
     private struct Moment {
@@ -339,9 +340,10 @@ struct WeeklyView: View {
                 }
             }.padding(18)
         }
-        .font(.system(size: 12)).monospacedDigit()
+        .font(PanelTheme.body).monospacedDigit()
         .frame(minWidth: 680, minHeight: 320)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Palette.chrome)
+        .tint(Palette.accent)
     }
 
     private func calendarGrid(_ week: HeatWeek) -> some View {
@@ -350,7 +352,7 @@ struct WeeklyView: View {
             ForEach(0..<7) { day in
                 HStack(spacing: 3) {
                     Text(calendar.shortWeekdaySymbols[(day + 1) % 7])
-                        .font(.system(size: 10)).frame(width: 27, alignment: .leading)
+                        .font(PanelTheme.detail).frame(width: 27, alignment: .leading)
                     ForEach(0..<24) { hour in
                         let seconds = week.hours[day][hour]
                         RoundedRectangle(cornerRadius: 2)
@@ -362,14 +364,14 @@ struct WeeklyView: View {
             }
             HStack {
                 Text("00"); Spacer(); Text("06"); Spacer(); Text("12"); Spacer(); Text("18"); Spacer(); Text("24")
-            }.font(.system(size: 9)).foregroundStyle(.secondary).padding(.leading, 29)
+            }.font(PanelTheme.small).foregroundStyle(.secondary).padding(.leading, 29)
             HStack(spacing: 4) {
                 Text("Less")
                 ForEach([0.0, 45, 180, 310, 440], id: \.self) { seconds in
                     RoundedRectangle(cornerRadius: 2).fill(cellColor(seconds)).frame(width: 12, height: 9)
                 }
                 Text("More · up to 7+ min")
-            }.font(.system(size: 9)).foregroundStyle(.secondary)
+            }.font(PanelTheme.small).foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity)
     }
 

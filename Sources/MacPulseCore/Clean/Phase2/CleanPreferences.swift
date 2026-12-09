@@ -89,22 +89,24 @@ public struct CleanPreferences: Sendable {
 
     public func restore(_ undo: CleanPhase2Undo) async throws -> CleanPhase2ActionResult {
         guard case let .preference(key, prior, expected) = undo else { throw CleanPhase2Error.ineligible }
-        return try await change(key, expected: expected, next: prior)
+        return try await change(key, expected: expected, next: prior, restoring: true)
     }
 
     private func change(
-        _ key: CleanPreferenceKey, expected: CleanPreferenceValue, next: CleanPreferenceValue
+        _ key: CleanPreferenceKey, expected: CleanPreferenceValue, next: CleanPreferenceValue, restoring: Bool = false
     ) async throws -> CleanPhase2ActionResult {
         try Task.checkCancellation()
         return try await executor.execute { journal in
-            guard try store.value(for: key) == expected else { throw CleanPhase2Error.changed }
+            let observed = try store.value(for: key)
+            try journal.reconcilePreference(key, observed: observed)
+            guard observed == expected else { throw CleanPhase2Error.changed }
             guard expected != next else { return CleanPhase2ActionResult(changedCount: 0) }
             let undo = CleanPhase2Undo.preference(key, prior: expected, expected: next)
             return try journal.perform(.preference(key, prior: expected, next: next), recovery: undo) {
                 guard try store.value(for: key) == expected else { throw CleanPhase2Error.changed }
                 try store.set(next, for: key)
                 guard try store.value(for: key) == next else { throw CleanPhase2Error.verificationFailed }
-                return CleanPhase2ActionResult(changedCount: 1, undo: undo)
+                return CleanPhase2ActionResult(changedCount: 1, undo: restoring ? nil : undo)
             }
         }
     }

@@ -23,12 +23,12 @@ struct SettingsView: View {
                     } label: {
                         VStack(spacing: 4) {
                             Image(systemName: tab.icon).font(.system(size: 17))
-                            Text(tab.rawValue).font(.system(size: 11, weight: .medium))
+                            Text(tab.rawValue).font(PanelTheme.label.weight(.medium))
                         }
                         .frame(width: 86, height: 46)
-                        .foregroundStyle(dashboard.settingsTab == tab ? Color.accentColor : .secondary)
+                        .foregroundStyle(dashboard.settingsTab == tab ? Palette.accent : .secondary)
                         .background(dashboard.settingsTab == tab ? Palette.track : .clear,
-                                    in: RoundedRectangle(cornerRadius: 8))
+                                    in: RoundedRectangle(cornerRadius: PanelTheme.radius))
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(dashboard.settingsTab == tab ? .isSelected : [])
@@ -49,9 +49,10 @@ struct SettingsView: View {
                 }.padding(17).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .font(.system(size: 12))
+        .font(PanelTheme.body)
         .frame(minWidth: 470, minHeight: 420)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Palette.chrome)
+        .tint(Palette.accent)
     }
 
     private var general: some View {
@@ -63,10 +64,8 @@ struct SettingsView: View {
                                                   count: dashboard.live.models.visible(using: config).count,
                                                   config: config, hot: dashboard.live.activeEvent != nil))
             }
-            .padding(9)
-            .background(.linearGradient(colors: [.indigo.opacity(0.28), .cyan.opacity(0.16)],
-                                        startPoint: .topLeading, endPoint: .bottomTrailing),
-                        in: RoundedRectangle(cornerRadius: 8))
+            .padding(PanelTheme.padding)
+            .modifier(PanelCard(hero: true))
             group {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("Menu bar shows")
@@ -148,7 +147,7 @@ struct SettingsView: View {
                 Tag(label: "derived")
             }
             .foregroundStyle(.secondary).padding(9)
-            .background(Palette.card, in: RoundedRectangle(cornerRadius: 7))
+            .modifier(PanelCard())
             .help("Estimated from per-minute peaks. Short spikes and sample gaps can change the count.")
         }
         .onAppear(perform: loadTriggers)
@@ -212,7 +211,7 @@ struct SettingsView: View {
                 Text(axis[0]); Spacer()
                 Text(axis[1]); Spacer()
                 Text(axis[2])
-            }.font(.system(size: 10)).foregroundStyle(.secondary)
+            }.font(PanelTheme.detail).foregroundStyle(.secondary)
         }.padding(10)
     }
 
@@ -291,7 +290,7 @@ struct SettingsView: View {
     private func group<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 0, content: content)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.card, in: RoundedRectangle(cornerRadius: 9))
+            .modifier(PanelCard())
             .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(Palette.line) }
     }
 
@@ -300,7 +299,7 @@ struct SettingsView: View {
         HStack(spacing: 9) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).lineLimit(2)
-                if let detail { Text(detail).foregroundStyle(.secondary).font(.system(size: 10)) }
+                if let detail { Text(detail).foregroundStyle(.secondary).font(PanelTheme.detail) }
             }
             Spacer(minLength: 4)
             content()

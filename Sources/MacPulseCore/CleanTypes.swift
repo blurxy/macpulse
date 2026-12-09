@@ -121,6 +121,10 @@ public struct CleanCandidate: Identifiable, Sendable {
     let objects: [CleanReviewedObject]
 
     public var selectable: Bool { risk != .keep && !objects.isEmpty }
+    public var qualifiesForLiveMove: Bool {
+        selectable && objects.allSatisfy { CleanRelease.qualifiedTrashRules.contains($0.rule) }
+    }
+
     public var originalPaths: [URL] { objects.isEmpty ? [url] : objects.map(\.location.url) }
 
     public static func kept(category: CleanCategory, title: String, owner: String, url: URL,

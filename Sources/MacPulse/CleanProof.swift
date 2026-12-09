@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import MacPulseCore
 import SwiftUI
 
@@ -32,29 +33,112 @@ enum CleanProof {
                                           freeBefore: disk.freeBytes, freeAtCompletion: disk.freeBytes,
                                           freeAfterSettling: disk.freeBytes, affectedCandidates: [], messages: [])
                 if phase == .error { session.message = "The scan could not read one cache location. Try again to refresh the map." }
-                let view = CleanView(session: session, goLive: {}, expand: {}, renderingFixture: true)
-                    .environment(\.colorScheme, scheme)
-                    .frame(width: 380, height: 590)
-                let bounds = NSRect(x: 0, y: 0, width: 380, height: 590)
-                let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
-                window.isReleasedWhenClosed = false
-                window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
-                let host = NSHostingView(rootView: view)
-                window.contentView = host
-                host.frame = bounds
-                host.layoutSubtreeIfNeeded()
-                guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 760, pixelsHigh: 1180,
-                                                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                                 isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
-                                                 bitsPerPixel: 0) else { throw CleanFailure.unavailable }
-                rep.size = bounds.size
-                host.cacheDisplay(in: bounds, to: rep)
-                guard let png = rep.representation(using: .png, properties: [:]) else { throw CleanFailure.unavailable }
-                window.close()
-                let file = destination.appendingPathComponent("\(scheme == .dark ? "dark" : "light")-\(phase.rawValue).png")
-                try png.write(to: file, options: .atomic)
+                try capture(session, scheme: scheme, named: phase.rawValue, in: destination, fixture: true)
             }
         }
+    }
+
+    static func renderLive(in destination: URL, data: URL) async throws {
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        let session = CleanSession(directory: data, isolated: true)
+        session.open()
+        session.scan()
+        while session.phase == .scanning { try await Task.sleep(for: .milliseconds(100)) }
+        guard let snapshot = session.snapshot, session.phase == .results else { throw CleanFailure.unavailable }
+
+        let support = MacPulseData.directory
+        let dashboard = Dashboard(configuration: (try? Configuration.load(
+            from: support.appendingPathComponent("config.json"), createIfMissing: false)) ?? Configuration())
+        if let data = try? Data(contentsOf: AgentState.url(in: support)),
+           let state = try? JSONDecoder().decode(AgentState.self, from: data), state.isFresh(at: .now) {
+            dashboard.live.sample = state.sample
+            dashboard.live.history = [state.sample]
+        }
+        dashboard.live.agentHolds = try? SlotStore(directory: support).status()
+        let live = LivePanel(dashboard: dashboard, openHistory: { _ in }, openSettings: {}, openClean: {},
+                             quit: {}, resized: { _ in })
+        for scheme: ColorScheme in [.dark, .light] {
+            let appearance = scheme == .dark ? "dark" : "light"
+            try captureView(live, scheme: scheme, named: "live", in: destination)
+            session.homePage()
+            try capture(session, scheme: scheme, named: "results", in: destination)
+            session.showReview(.aiModels)
+            try capture(session, scheme: scheme, named: "review", in: destination)
+            session.homePage()
+            session.browse(.advanced)
+            try capture(session, scheme: scheme, named: "advanced", in: destination)
+            try compare(appearance, in: destination)
+        }
+        session.advanced.refresh(.memory)
+        while session.advanced.pageInProgress != nil { try await Task.sleep(for: .milliseconds(100)) }
+
+        let categories = CleanCategory.allCases.map { category -> [String: Any] in
+            let rows = snapshot.candidates.filter { $0.category == category }
+            let kept = Dictionary(grouping: rows.filter { !$0.selectable }, by: \.evidence)
+            return ["category": category.rawValue, "eligible_bytes": snapshot.candidateBytes(in: category),
+                    "held_reasons": kept.mapValues { $0.count },
+                    "visible_bytes": snapshot.map.filter { $0.category == category }.reduce(0) { $0 + $1.size.allocated }]
+        }
+        let memory = CleanPhase2Summary.read(.memory, in: data)
+        let report: [String: Any] = [
+            "categories": categories, "partial": snapshot.coverage.partial,
+            "home_trash_access": CleanRelease.canInspectHomeTrash(),
+            "memory_review": ["status": memory.status.rawValue, "process_count": memory.observation?.reviewedCount ?? 0]
+        ]
+        let encoded = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+        try encoded.write(to: data.appendingPathComponent("live-proof.json"), options: .atomic)
+    }
+
+    private static func capture(_ session: CleanSession, scheme: ColorScheme, named name: String, in destination: URL,
+                                fixture: Bool = false) throws {
+        try captureView(CleanView(session: session, goLive: {}, expand: {}, renderingFixture: fixture),
+                        scheme: scheme, named: name, in: destination)
+    }
+
+    private static func captureView(_ content: some View, scheme: ColorScheme, named name: String,
+                                    in destination: URL) throws {
+        let view = content.environment(\.colorScheme, scheme).frame(width: PanelTheme.width, height: PanelTheme.height)
+        let bounds = NSRect(x: 0, y: 0, width: PanelTheme.width, height: PanelTheme.height)
+        let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+        let host = NSHostingView(rootView: view)
+        window.contentView = host
+        host.frame = bounds
+        host.layoutSubtreeIfNeeded()
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 760, pixelsHigh: 1180,
+                                        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                        isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
+                                        bitsPerPixel: 0) else { throw CleanFailure.unavailable }
+        rep.size = bounds.size
+        host.cacheDisplay(in: bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else { throw CleanFailure.unavailable }
+        let file = destination.appendingPathComponent("\(scheme == .dark ? "dark" : "light")-\(name).png")
+        try png.write(to: file, options: .atomic)
+    }
+
+    private static func compare(_ appearance: String, in directory: URL) throws {
+        let width = Int(PanelTheme.width) * 2
+        let height = Int(PanelTheme.height) * 2
+        let pages = ["live", "results", "review", "advanced"]
+        guard let context = CGContext(data: nil, width: width * pages.count, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw CleanFailure.unavailable
+        }
+        for (index, page) in pages.enumerated() {
+            let file = directory.appendingPathComponent("\(appearance)-\(page).png")
+            guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw CleanFailure.unavailable }
+            context.draw(image, in: CGRect(x: width * index, y: 0, width: width, height: height))
+        }
+        guard let capture = context.makeImage(),
+              let png = NSBitmapImageRep(cgImage: capture).representation(using: .png, properties: [:])
+        else { throw CleanFailure.unavailable }
+        try png.write(to: directory.appendingPathComponent("\(appearance)-comparison.png"), options: .atomic)
     }
 
     private static func row(_ name: String, _ category: CleanCategory, bytes: Int64) -> CleanMapRow {

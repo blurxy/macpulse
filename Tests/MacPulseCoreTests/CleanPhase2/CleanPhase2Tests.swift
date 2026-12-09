@@ -177,6 +177,45 @@ final class CleanPhase2Tests: XCTestCase {
         XCTAssertTrue(observed.partial)
     }
 
+    func testPreferencesUseSharedJournalAndPersistUndoAcrossExecutors() async throws {
+        let fixture = try CleanFixture()
+        let preferences = PreferenceFixture(.absent)
+        let first = fixture.executor()
+        let changed = try await CleanPreferences(store: preferences, executor: first)
+            .apply(.dockAutohide, expected: .absent, enabled: true)
+        XCTAssertEqual(changed.changedCount, 1)
+
+        let restarted = fixture.executor()
+        let persisted = try await restarted.preferenceUndo()
+        let undo = try XCTUnwrap(persisted)
+        XCTAssertEqual(undo, changed.undo)
+        _ = try await CleanPreferences(store: preferences, executor: restarted).restore(undo)
+        XCTAssertEqual(preferences.value, .absent)
+        let finished = try await restarted.preferenceUndo()
+        XCTAssertNil(finished)
+        let entries = try CleanJournal(root: CleanStore(base: fixture.support).open(create: false)).read()
+        XCTAssertEqual(entries.map(\.kind), [.advancedIntent, .advancedSucceeded, .advancedIntent, .advancedSucceeded])
+    }
+
+    func testInterruptedPreferenceIntentReconcilesAgainstObservedValue() async throws {
+        let fixture = try CleanFixture()
+        let key = CleanPreferenceKey.dockAutohide
+        let undo = CleanPhase2Undo.preference(key, prior: .absent, expected: .on)
+        let executor = fixture.executor()
+        do {
+            _ = try await executor.execute { journal in
+                _ = try journal.recordIntent(.preference(key, prior: .absent, next: .on), recovery: undo)
+                throw CleanExecutor.Interrupted()
+            }
+            XCTFail("Expected interrupted operation.")
+        } catch is CleanExecutor.Interrupted {}
+        let preferences = PreferenceFixture(.on)
+        let restarted = fixture.executor()
+        _ = try await CleanPreferences(store: preferences, executor: restarted).apply(key, expected: .on, enabled: true)
+        let record = try await restarted.preferenceUndo()
+        XCTAssertEqual(record, undo)
+    }
+
     func testSummaryIsPrivateFreshStaleAndRefusesSymbolicLink() throws {
         let directory = try scratch()
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -101,3 +101,55 @@ Use disposable Apple Silicon accounts or test systems with generated files. Cove
 | Verify uninstall ownership and background state | On a disposable account, install sample third-party bundles with similar identifiers, signed helpers, shared group containers, a receipt-managed install and a legacy user agent. Check the uninstall report, independently verify the bundle identities and receipts, and test the matched components in Trash and restore. For a qualified legacy agent, compare `launchctl print` and `launchctl print-disabled` before disabling, after disabling, and after a separately confirmed restore. Inject an unload failure and a failed rollback. | Exact ownership rules keep lookalikes, shared or managed data and privileged files safe. Verified user agent changes preserve and recover the captured service state. |
 | Qualify maintenance actions | Run `swift test --filter CleanMaintenanceTests`, then verify the fixed commands individually in the disposable account. Compare three same-host DNS lookups before and after the single prompt, test Spotlight with indexing enabled and a fixture query through rebuild completion, and compare user-domain LaunchServices handler count, order and timing. Check the legacy Periodic job definitions and log evidence on a supported system, and the read-only review on a modern system. Exercise cancellation, denial, a held build slot and an unqualified OS version. | Runtime command gates fail closed. The measured before and after values and the completed, denied or pending status describe the observed result. |
 | Verify the installed experience and scan isolation | On both test releases install the ad-hoc bundle using `scripts/bundle.sh` and `scripts/agent.sh restart`. Use an actual low-disk notification to open Clean, dismiss another alert to verify it is inert, and test the normal popover and larger window. Check keyboard focus, VoiceOver and Reduce Motion. On a quiescent fixture volume compare pre-scan and post-scan file counts, hashes and `df`, then match the published summary to `reclaimable_space` and check idle CPU with all Clean surfaces closed. | The normal app paths preserve consent and accessibility, scanning leaves fixture data unchanged, the tool reflects the app's summary, and Clean preserves the monitor's idle behavior. |
+
+## Live cleanup enabled
+
+### Qualification result · 9 December 2026
+
+**Live Trash remains gated on this Mac.** On Apple Silicon with macOS 27.3 (26C5056a) and Swift 6.4.2, the standard suite passed 73 of 74 tests. The suite skips the one opt-in native qualification unless explicitly selected. The explicit native run executed that one test and stopped before moving any generated files when macOS returned `EPERM` opening `~/.Trash`. The same permission is needed to verify the returned Trash path and reconcile an interrupted move. The per-rule live allowlist remains empty. The first real cleanup is still reserved for the account owner.
+
+Run the native qualification with `MACPULSE_QUALIFY_TRASH=1 swift test --filter CleanNativeTrashTests` while holding the MacPulse heavy-build slot. It uses generated logs and Hub cache entries under `.build/clean-fixtures` and `~/Library/Caches/MacPulseCleanQualification/`. The test checks returned Trash names, content hashes, inode identity, destination conflicts, replaced parents, missing Trash items, interruptions at all four journal boundaries, and simultaneous executor exclusion. Trash cleanup checks the exact returned name and original device and inode. The permission check on this run prevented those native cases from executing. The standard suite still verified fixture Trash recovery, exclusive restore, and rollback.
+
+### Scope and decisions
+
+- Hub download evidence consists of validated local refs, snapshots and private blobs. If a cached tree listing exists, the snapshot must match it. Partial downloads, unresolved links, shared blob layouts, open files, download locks and GPU holds are held. The scan makes no network request to establish Hub provenance and does not infer public repository visibility. [Hugging Face cache layout](https://huggingface.co/docs/hub/en/local-cache) · [Cached tree format](https://github.com/huggingface/huggingface_hub/blob/main/src/huggingface_hub/_tree_cache.py)
+- Ollama checks the local process list and loopback running-model endpoint. LM Studio checks the app and server processes. Both remain held when the model's origin cannot be distinguished from an import or local creation. Developer paths have closed-file checks alongside their existing tool and build gates. Homebrew and uv still require reference and lock evidence for eligible removal.
+- The popover and larger window share Advanced tools and one session. Phase 2 uses the Clean executor and durable journal. Preference Undo and interrupted-intent reconciliation passed with a fixture preference store. Browser writes require a version-qualified offline adapter and exact consent. Live Finder and Dock writes, process control, and browser cleanup remain gated by their separate release checks.
+
+
+### Installed preview and real scan
+
+The ad-hoc bundle was restarted through LaunchAgent and verified byte-for-byte at ~/Applications/MacPulse.app. An isolated instance of that installed bundle ran the normal Clean scan against the home Data volume and returned false from the native Trash access check. The app displayed **5.09 GB potentially reclaimable** across three idle Hub downloads. The estimate is an upper bound on allocated bytes. The installed Move to Trash control remains gated.
+
+| Category | Visible allocated bytes | Items to review | Held rows | Potentially reclaimable bytes |
+| --- | ---: | ---: | ---: | ---: |
+| AI models | 24,519,376,896 | 3 | 19 | 5,089,804,288 |
+| Developer | 15,086,608,384 | 0 | 7 | 0 |
+| App leftovers | 9,562,251,264 | 0 | 4 | 0 |
+| System data | 4,036,190,208 | 0 | 0 | 0 |
+
+- **AI models.** 19 × This cache has shared, modified, partial or unverified contents.
+- **Developer.** 1 × Current installed formula or cask references could not be ruled out. 1 × Device data and runtime images are managed by Xcode. 1 × Only the visible allocation could be measured. 1 × Project or build-output ownership could not be verified. 1 × Simulator shutdown and Xcode idle state could not be verified. 1 × The configured default cache or build activity could not be verified. 1 × The configured default cache or writer quiescence could not be verified.
+- **App leftovers.** 1 × Only the visible allocation could be measured. 3 × This measured location has no automatic removal rule.
+
+The scan visited 514,601 entries. Time budget and permission coverage were partial. The read-only MCP output from `reclaimable_space` matched all category bytes and counts, and `clean_review` matched the Advanced tools Memory review's 20 processes and partial coverage. The Clean journal contained one scan request and one completed scan. No staging directory was created.
+
+| Accessible paths sampled | Files before → after | Directories before → after | Unreadable branches before → after |
+| --- | ---: | ---: | ---: |
+| AI models | 321 → 321 | 159 → 159 | 0 → 0 |
+| Developer | 148,257 → 148,257 | 15,883 → 15,883 | 0 → 0 |
+| App leftovers (user app data) | 441,310 → 441,310 | 27,469 → 27,469 | 15 → 15 |
+| System data (user caches and logs) | 367,577 → 367,578 | 12,721 → 12,721 | 13 → 13 |
+
+The home volume reported 431,859,876 used and 19,565,008 available 1,024-byte blocks before the scan. It reported 431,863,140 used and 19,561,744 available blocks afterward. These are live filesystem totals. Read-only scanner access, the unchanged counts where observed, and the scan-only journal provide evidence about the scan itself.
+
+### Shared appearance and closed-panel cost
+
+Live, Clean results, Clean review and Advanced tools use the same waveform header, footer, blue-green accent, ten-point cards and type scale. History, Settings and the menu-bar pill use the same tokens where their controls overlap. The follow-up visual pass removed disabled selection controls, shortened the model labels while preserving their full paths in each disclosure, aligned the Advanced cards and matched the Continue link to the shared accent. Comparison renders use the installed app's actual views and live readings at 380 × 590 points, with 2× image density. The larger Clean window uses the same Advanced entry and retained session through the shared Clean view.
+
+- [Dark comparison](screens/unified/dark-comparison.png) · [Light comparison](screens/unified/light-comparison.png)
+- [Dark results](screens/final/dark-results.png) · [Light results](screens/final/light-results.png)
+- [Dark review](screens/final/dark-review.png) · [Light review](screens/final/light-review.png)
+- [Dark Advanced tools](screens/final/dark-advanced.png) · [Light Advanced tools](screens/final/light-advanced.png)
+
+The installed monitor used an average of **0.67% of one CPU core** over 60.03 seconds after the screenshot process exited and with the monitor's Clean surfaces closed. The launchd process was unchanged at both measurement endpoints.

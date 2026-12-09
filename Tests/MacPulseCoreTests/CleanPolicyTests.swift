@@ -46,7 +46,8 @@ final class CleanPolicyTests: XCTestCase {
             let reviewed = try fixture.objectWithFile(path, rule: rule)
             let policy = try CleanPolicy(home: fixture.root)
             let file = reviewed.location.url
-            try Data("changed size".utf8).write(to: file)
+            let payload = rule == .huggingFace ? file.appendingPathComponent("refs/main") : file
+            try Data("changed size".utf8).write(to: payload)
             XCTAssertThrowsError(try policy.revalidate(reviewed), rule.rawValue)
             let parent = file.deletingLastPathComponent()
             let moved = fixture.root.appendingPathComponent("elsewhere")
@@ -111,7 +112,11 @@ final class CleanPolicyTests: XCTestCase {
 
 private extension CleanFixture {
     func objectWithFile(_ path: String, rule: CleanRuleID) throws -> CleanReviewedObject {
-        _ = try file(path)
+        if rule == .huggingFace {
+            _ = try hubRepository(path)
+        } else {
+            _ = try file(path)
+        }
         return try object(path, rule: rule)
     }
 }

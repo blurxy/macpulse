@@ -63,28 +63,21 @@ public struct CleanPhase2Summary: Codable, Equatable, Sendable {
         }
     }
 
-    /// The selected data directory and Clean child must already be private and
-    /// initialized by the app host. The MCP server calls only read.
+    /// The app publishes an aggregate. The MCP server only reads it.
     public func publish(in directory: URL) throws {
         try validate()
-        let target = directory.appendingPathComponent("Clean")
-        let fd = try CleanPhase2Files.openExisting(target, flags: O_RDONLY | O_DIRECTORY)
-        defer { close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o077 == 0 else {
-            throw CleanPhase2Error.unavailable
-        }
-        let scratch = ".phase2-" + UUID().uuidString
-        let output = openat(fd, scratch, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard output >= 0 else { throw CleanPhase2Error.unavailable }
-        let handle = FileHandle(fileDescriptor: output, closeOnDealloc: true)
-        defer {
-            try? handle.close()
-            unlinkat(fd, scratch, 0)
-        }
-        try handle.write(contentsOf: JSONEncoder().encode(self))
-        guard fsync(output) == 0, renameat(fd, scratch, fd, Self.filename) == 0 else {
-            throw CleanPhase2Error.unavailable
+        try CleanStore(base: directory).locked { root in
+            let existing = try? JSONDecoder().decode(Self.self,
+                from: root.smallFile(Self.filename, limit: 16_384, privateFile: true))
+            var byArea: [Area: Observation] = [:]
+            if let existing, (try? existing.validate()) != nil {
+                for observation in existing.observations { byArea[observation.area] = observation }
+            }
+            for observation in observations where byArea[observation.area].map({ $0.observedAt <= observation.observedAt }) != false {
+                byArea[observation.area] = observation
+            }
+            let merged = Self(observations: Area.allCases.compactMap { byArea[$0] })
+            try CleanStore.atomic(JSONEncoder().encode(merged), name: Self.filename, in: root, limit: 16_384)
         }
     }
 

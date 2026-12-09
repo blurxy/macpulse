@@ -24,22 +24,24 @@ final class CleanAdvancedSession: ObservableObject {
     let preferenceStore: any CleanPreferenceStore
     let preferenceActions: CleanPreferences?
     let publishesSummaries: Bool
+    private let executor: CleanExecutor?
     private var task: Task<Void, Never>?
     private var observations: [CleanPhase2Summary.Area: CleanPhase2Summary.Observation] = [:]
 
     init(directory: URL, inventory: any CleanSecurityInventory = CleanLocalSecurityInventory(),
          executor: (any CleanPhase2Executor)? = nil, preferenceStore: any CleanPreferenceStore = CleanCFPreferences(),
-         publishesSummaries: Bool = true) {
+         publishesSummaries: Bool = true, processWrites: Bool = false, preferenceWrites: Bool = false) {
         self.directory = directory
         self.inventory = inventory
         self.preferenceStore = preferenceStore
         self.publishesSummaries = publishesSummaries
-        self.processActions = executor.map { executor in
+        self.executor = executor as? CleanExecutor
+        self.processActions = (processWrites ? executor : nil).map { executor in
             CleanProcessActions(backend: CleanLocalProcesses(), executor: executor) {
                 try !SlotStore(directory: directory).status().isEmpty
             }
         }
-        self.preferenceActions = executor.map { CleanPreferences(store: preferenceStore, executor: $0) }
+        self.preferenceActions = (preferenceWrites ? executor : nil).map { CleanPreferences(store: preferenceStore, executor: $0) }
     }
 
     func refresh(_ page: CleanAdvancedPage) {
@@ -49,6 +51,7 @@ final class CleanAdvancedSession: ObservableObject {
         let directory = directory
         let inventory = inventory
         let preferenceStore = preferenceStore
+        let executor = preferenceActions == nil ? nil : executor
         task = Task.detached(priority: .userInitiated) { [weak self] in
             let runner = CleanLocalDiagnosticRunner()
             switch page {
@@ -65,7 +68,8 @@ final class CleanAdvancedSession: ObservableObject {
                 let values = CleanPreferenceKey.allCases.compactMap { key in
                     (try? preferenceStore.value(for: key)).map { (key, $0) }
                 }
-                if !Task.isCancelled { await self?.receivePreferences(Dictionary(uniqueKeysWithValues: values)) }
+                let undo = try? await executor?.preferenceUndo()
+                if !Task.isCancelled { await self?.receivePreferences(Dictionary(uniqueKeysWithValues: values), undo: undo) }
             case .diagnostics:
                 let diagnostics = CleanDiagnostics(runner: runner)
                 let disk = diagnostics.startupDisk()
@@ -162,7 +166,10 @@ final class CleanAdvancedSession: ObservableObject {
                                       discovery.installerReceipts != nil].filter { $0 }.count))
     }
 
-    private func receivePreferences(_ values: [CleanPreferenceKey: CleanPreferenceValue]) { preferences = values }
+    private func receivePreferences(_ values: [CleanPreferenceKey: CleanPreferenceValue], undo: CleanPhase2Undo?) {
+        preferences = values
+        undoPreference = undo
+    }
 
     private func receiveAssessment(_ result: CleanSecurityItem.Notarization, for itemID: String) {
         assessment[itemID] = result

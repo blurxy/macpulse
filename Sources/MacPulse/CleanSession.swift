@@ -6,7 +6,7 @@ import SwiftUI
 @MainActor
 final class CleanSession: ObservableObject {
     enum Phase: String, CaseIterable { case idle, scanning, results, review, cleaning, done, error }
-    enum Page: Equatable { case overview, map, uninstall, login, maintenance, activity }
+    enum Page: Equatable { case overview, map, uninstall, login, maintenance, activity, advanced }
     enum Confirmation: Identifiable {
         case trash, restore(CleanActivity), batchRestore(UUID), service(LaunchItemRecord), maintenance(MaintenanceAction)
 
@@ -63,6 +63,7 @@ final class CleanSession: ObservableObject {
 
     var diskDidChange: (() -> Void)?
     let isolated: Bool
+    let advanced: CleanAdvancedSession
     private let scanner: CleanScanner
     private let executor: CleanExecutor
     private let inventory: CleanAppInventory
@@ -77,7 +78,11 @@ final class CleanSession: ObservableObject {
         self.directory = directory
         self.isolated = isolated
         scanner = .init(directory: directory)
-        executor = .init(directory: directory, isolated: isolated)
+        let executor = CleanExecutor(directory: directory, isolated: isolated)
+        self.executor = executor
+        advanced = .init(directory: directory, executor: executor, publishesSummaries: true,
+                         processWrites: !isolated && CleanRelease.advancedProcessActionsQualified,
+                         preferenceWrites: !isolated && CleanRelease.advancedPreferenceActionsQualified)
         inventory = .init(data: directory)
         launchControl = .init(directory: directory, isolated: isolated)
         maintenanceRunner = .init(directory: directory, isolated: isolated)
@@ -159,13 +164,17 @@ final class CleanSession: ObservableObject {
     }
 
     func toggle(_ row: CleanCandidate) {
-        guard row.selectable, !stale else { return }
+        guard row.qualifiesForLiveMove, writesEnabled, !stale else { return }
         if !selection.insert(row.id).inserted { selection.remove(row.id) }
     }
 
     func browse(_ requested: Page) {
         page = requested
         detail?.cancel()
+        if requested == .advanced {
+            loadingDetail = false
+            return
+        }
         loadingDetail = true
         let inventory = inventory
         let records = records
@@ -211,6 +220,7 @@ final class CleanSession: ObservableObject {
     }
 
     func homePage() {
+        if page == .advanced { advanced.cancelReview() }
         detail?.cancel()
         page = .overview
         loadingDetail = false

@@ -86,21 +86,10 @@ func bytes(_ count: UInt64) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(clamping: count), countStyle: .memory)
 }
 
-enum Palette {
-    static let shares: [Color] = [.purple, .cyan, .indigo]
-    static let track = Color.primary.opacity(0.10)
-    static let card = Color.primary.opacity(0.055)
-    static let line = Color.primary.opacity(0.09)
-
-    static func share(_ index: Int, other: Bool = false) -> Color {
-        other ? .gray : shares[index % shares.count]
-    }
-}
-
 struct Tag: View {
     var label: String
     var body: some View {
-        Text(label).font(.system(size: 9, weight: .medium))
+        Text(label).font(PanelTheme.small.weight(.medium))
             .foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 2)
             .background(RoundedRectangle(cornerRadius: 4).strokeBorder(Palette.line))
     }
@@ -113,7 +102,7 @@ struct SectionHeading<Trailing: View>: View {
         HStack(spacing: 5) {
             Text(title).fontWeight(.semibold)
             Spacer()
-            trailing.font(.system(size: 10)).foregroundStyle(.secondary)
+            trailing.font(PanelTheme.detail).foregroundStyle(.secondary)
         }
     }
 }
@@ -137,7 +126,7 @@ struct AgentsRow: View {
                 Text(rows == nil ? "No slot data" : empty)
             }
         }
-        .font(.system(size: 11))
+        .font(PanelTheme.label)
         .foregroundStyle(.secondary)
     }
 }

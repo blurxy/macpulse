@@ -2,9 +2,25 @@ import Darwin
 import Foundation
 
 public enum CleanRelease {
-    /// Production filesystem and service mutations require the disposable-system release check.
-    public static let liveActionsQualified = false
-    public static let qualificationMessage = "File moves and system changes are disabled until the disposable-system safety checks pass."
+    // Record native Trash qualification for each enabled rule in the release report.
+    static let qualifiedTrashRules: Set<CleanRuleID> = []
+    public static var liveActionsQualified: Bool { !qualifiedTrashRules.isEmpty }
+    public static let serviceActionsQualified = false
+    public static let advancedProcessActionsQualified = false
+    public static let advancedPreferenceActionsQualified = false
+    public static func canInspectHomeTrash() -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        do {
+            let trash = try CleanDirectory.open(home.appendingPathComponent(".Trash"))
+            try trash.requirePrivate()
+            guard try trash.identity().inode.device == CleanDirectory.open(home).identity().inode.device
+            else { return false }
+            _ = try trash.entries().next()
+            return true
+        } catch { return false }
+    }
+
+    public static let qualificationMessage = "Trash and Restore require verified access to the home Trash."
 }
 
 public struct ReviewedSelection: Sendable {
@@ -98,27 +114,46 @@ struct CleanTrash: Sendable {
 }
 
 public actor CleanExecutor {
+    enum Checkpoint: Sendable { case intent, staged, trashed, restored }
+    struct Interrupted: Error {}
+    private let checkpoint: (@Sendable (Checkpoint) throws -> Void)?
     private let home: URL
-    private let store: CleanStore
+    let store: CleanStore
     private let enabled: Bool
     private let trash: CleanTrash
-    private let fixtureValidation: (@Sendable (CleanReviewedObject) throws -> Void)?
+    private let isolated: Bool
+    let fixtureValidation: (@Sendable (CleanReviewedObject) throws -> Void)?
 
     public init(directory: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser, isolated: Bool) {
         self.home = home
+        self.isolated = isolated
         store = .init(base: directory)
         enabled = CleanRelease.liveActionsQualified && !isolated
         trash = .system(home: home)
         fixtureValidation = nil
+        checkpoint = nil
     }
 
     init(directory: URL, home: URL, trash: CleanTrash,
+         checkpoint: (@Sendable (Checkpoint) throws -> Void)? = nil,
          validation: @escaping @Sendable (CleanReviewedObject) throws -> Void) {
         self.home = home
+        isolated = true
         store = .init(base: directory)
         enabled = true
         self.trash = trash
         fixtureValidation = validation
+        self.checkpoint = checkpoint
+    }
+
+    nonisolated func allowsAdvanced(_ mutation: CleanPhase2Mutation) -> Bool {
+        if fixtureValidation != nil { return true }
+        guard !isolated else { return false }
+        switch mutation {
+        case .process(_, .quit): return CleanRelease.advancedProcessActionsQualified
+        case .preference: return CleanRelease.advancedPreferenceActionsQualified
+        case .process, .browser: return false
+        }
     }
 
     public func move(_ selection: ReviewedSelection,
@@ -131,6 +166,7 @@ public actor CleanExecutor {
         let operation = UUID()
         let freeBefore = DiskSpace.read(at: home)?.freeBytes
         let result = try store.locked { root in
+            _ = try verifiedTrashRoot(device: policy.device)
             let journal = CleanJournal(root: root)
             try reconcile(journal, policy: policy)
             let entries = try journal.read()
@@ -159,13 +195,22 @@ public actor CleanExecutor {
                     for object in row.objects {
                         try Task.checkCancellation()
                         update(.init(processed: processed, count: total, bytes: bytes, current: object.location.name))
-                        try verify(object, catalog: catalog)
-                        completed.append(try move(object, row: row.id, transaction: operation, journal: journal, policy: policy))
+                        let transfer = {
+                            try self.verify(object, catalog: catalog)
+                            return try self.move(object, row: row.id, transaction: operation, journal: journal, policy: policy)
+                        }
+                        if object.rule == .huggingFace, fixtureValidation == nil {
+                            completed.append(try CleanHubCache.withLocks(for: object.location, create: true, action: transfer))
+                        } else {
+                            completed.append(try transfer())
+                        }
                         processed += 1
                     }
                     moved += completed.count
                     for event in completed { bytes = CleanSize.add(bytes, event.account ?? 0) }
                     removed.insert(row.id)
+                } catch let interruption as Interrupted {
+                    throw interruption
                 } catch {
                     failed += 1
                     skipped += max(0, row.objects.count - completed.count - 1)
@@ -219,6 +264,8 @@ public actor CleanExecutor {
                 do {
                     try restore(target, journal: journal, policy: policy)
                     restored += 1
+                } catch let interruption as Interrupted {
+                    throw interruption
                 } catch {
                     let message = Self.safeMessage(error)
                     try journal.append(.init(.refused, transaction: request, note: message, authorization: "foreground_restore"))
@@ -243,6 +290,7 @@ public actor CleanExecutor {
             try catalog.policy.revalidate(object)
             try fixtureValidation(object)
         } else {
+            guard CleanRelease.qualifiedTrashRules.contains(object.rule) else { throw CleanFailure.unsupported }
             try catalog.recheck(object)
         }
     }
@@ -261,6 +309,7 @@ public actor CleanExecutor {
                                        stage: stagePath, account: object.stamp.size.allocated,
                                        authorization: "foreground_selection")
         try journal.append(intent)
+        try checkpoint?(.intent)
         var wasStaged = false
         var attemptedTrash = false
         do {
@@ -272,6 +321,7 @@ public actor CleanExecutor {
             guard staged.identity.sameContentsAfterRename(as: object.stamp.identity),
                   staged.descendants == object.stamp.descendants else { throw CleanFailure.changed }
             try journal.append(intent.transition(.staged))
+            try checkpoint?(.staged)
             guard try stage.identity(object.location.name) == staged.identity,
                   try CleanDirectory.open(trash.root).identity().sameObject(as: trashParent.identity())
             else { throw CleanFailure.changed }
@@ -279,9 +329,12 @@ public actor CleanExecutor {
             let destination = try trash.move(stagePath)
             try verifyTrash(destination, object: object, policy: policy)
             try trashParent.sync()
+            try checkpoint?(.trashed)
             let receipt = intent.transition(.trashed, trash: destination)
             try journal.append(receipt)
             return receipt
+        } catch let interruption as Interrupted {
+            throw interruption
         } catch {
             if !wasStaged {
                 try? journal.append(intent.transition(.refused, note: Self.safeMessage(error)))
@@ -318,6 +371,7 @@ public actor CleanExecutor {
         guard try destination.identity(object.location.name).sameContentsAfterRename(as: object.stamp.identity) else {
             throw CleanFailure.changed
         }
+        try checkpoint?(.restored)
         try journal.append(event.transition(.restored))
     }
 
@@ -387,7 +441,7 @@ public actor CleanExecutor {
             .appendingPathComponent(item.uuidString)
     }
 
-    private func verifiedTrashRoot(device: Int32) throws -> CleanDirectory {
+    func verifiedTrashRoot(device: Int32) throws -> CleanDirectory {
         let parent = try CleanDirectory.open(trash.root)
         try parent.requirePrivate()
         guard try parent.identity().inode.device == device else { throw CleanFailure.wrongVolume }

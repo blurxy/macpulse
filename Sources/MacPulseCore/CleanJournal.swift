@@ -49,6 +49,7 @@ public enum CleanActionKind: String, Codable, Sendable {
     case scanRequested, scanFinished, scanCancelled, scanFailed
     case consent, restoreRequested, launchControl, handoff, maintenance
     case intent, staged, trashed, recovered, restored, refused, pending
+    case advancedIntent, advancedSucceeded, advancedFailed, advancedPending
 }
 
 struct CleanJournalEntry: Codable, Sendable {
@@ -64,10 +65,15 @@ struct CleanJournalEntry: Codable, Sendable {
     let note: String?
     let account: Int64?
     let authorization: String?
+    let advancedMutation: CleanPhase2Mutation?
+    let advancedUndo: CleanPhase2Undo?
+    let advancedCount: Int?
 
     init(_ kind: CleanActionKind, transaction: UUID, item: UUID? = nil, candidate: UUID? = nil,
          reviewed: CleanReviewedObject? = nil, stage: URL? = nil, trash: URL? = nil, note: String? = nil,
-         account: Int64? = nil, authorization: String? = nil, timestamp: Date = .now) {
+         account: Int64? = nil, authorization: String? = nil, timestamp: Date = .now,
+         advancedMutation: CleanPhase2Mutation? = nil, advancedUndo: CleanPhase2Undo? = nil,
+         advancedCount: Int? = nil) {
         version = 1
         self.timestamp = timestamp
         self.kind = kind
@@ -80,6 +86,9 @@ struct CleanJournalEntry: Codable, Sendable {
         self.note = note
         self.account = account
         self.authorization = authorization
+        self.advancedMutation = advancedMutation
+        self.advancedUndo = advancedUndo
+        self.advancedCount = advancedCount
     }
 
     func transition(_ kind: CleanActionKind, trash: URL? = nil, note: String? = nil) -> Self {
@@ -88,7 +97,7 @@ struct CleanJournalEntry: Codable, Sendable {
     }
 }
 
-struct CleanJournal {
+struct CleanJournal: Sendable {
     static let rotationBytes = 8 * 1_048_576
     static let overflowLimit = 16 * 1_048_576
     private let name = "journal.jsonl"
@@ -126,7 +135,14 @@ struct CleanJournal {
         let cutoff = Date.now.addingTimeInterval(-90 * 86_400)
         guard info.bytes >= Self.rotationBytes || entries.first.map({ $0.timestamp < cutoff }) == true else { return }
         let outstanding = Set(Self.active(entries).compactMap(\.item))
-        let retained = entries.filter { $0.timestamp >= cutoff || $0.item.map(outstanding.contains) == true }
+        let advanced = Self.latestAdvanced(entries)
+        let advancedOutstanding = Set((advanced.filter {
+            $0.kind == .advancedIntent || $0.kind == .advancedPending
+        } + Self.reversibleAdvanced(advanced)).map(\.transaction))
+        let retained = entries.filter {
+            $0.timestamp >= cutoff || $0.item.map(outstanding.contains) == true ||
+                advancedOutstanding.contains($0.transaction)
+        }
         let encoder = JSONEncoder()
         var data = Data()
         for entry in retained {
@@ -137,6 +153,22 @@ struct CleanJournal {
         // still exceed the rotation size. The hard limit stops new mutations.
         if data.count < info.bytes {
             try CleanStore.atomic(data, name: name, in: root, limit: Self.overflowLimit)
+        }
+    }
+
+    static func latestAdvanced(_ entries: [CleanJournalEntry]) -> [CleanJournalEntry] {
+        var seen = Set<UUID>()
+        return entries.reversed().filter { entry in
+            entry.advancedMutation != nil && seen.insert(entry.transaction).inserted
+        }
+    }
+
+    static func reversibleAdvanced(_ newestFirst: [CleanJournalEntry]) -> [CleanJournalEntry] {
+        var seen = Set<CleanPreferenceKey>()
+        return newestFirst.filter { entry in
+            guard entry.kind == .advancedSucceeded else { return false }
+            if case .preference(let key, _, _) = entry.advancedMutation, !seen.insert(key).inserted { return false }
+            return entry.advancedUndo != nil
         }
     }
 
@@ -196,6 +228,10 @@ public struct CleanRecords: Sendable {
             case .launchControl: name = "Background service"
             case .handoff: name = "Opened external control"
             case .maintenance: name = "Maintenance"
+            case .advancedIntent: name = "Advanced action confirmed"
+            case .advancedSucceeded: name = "Advanced action verified"
+            case .advancedFailed: name = "Advanced action refused"
+            case .advancedPending: name = "Advanced action needs attention"
             default: name = "Clean activity"
             }
             return .init(id: UUID(), transaction: event.transaction, name: name, date: event.timestamp,

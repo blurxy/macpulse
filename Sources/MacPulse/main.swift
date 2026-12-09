@@ -18,6 +18,21 @@ MainActor.assumeIsolated {
         exit(0)
     }
 
+    if let destination = option("--render-clean-live"), let data = option("--data-directory") {
+        let application = NSApplication.shared
+        application.setActivationPolicy(.accessory)
+        Task { @MainActor in
+            do { try await CleanProof.renderLive(in: destination, data: data) }
+            catch {
+                FileHandle.standardError.write(Data("Live Clean proof failed.\n".utf8))
+                exit(1)
+            }
+            exit(0)
+        }
+        application.run()
+        exit(0)
+    }
+
     let support = MacPulseData.directory
     let label = Monitor.agentLabel
     let legacyAgent = arguments.isEmpty && FileManager.default.fileExists(atPath: Monitor.agentFile.path)

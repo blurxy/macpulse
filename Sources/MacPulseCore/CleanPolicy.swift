@@ -190,7 +190,9 @@ struct CleanPolicy: Sendable {
     func tree(parent: CleanDirectory, name: String, original: URL, rule: CleanRuleID,
               deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 4) throws -> CleanTreeStamp {
         let first = try parent.identity(name)
-        let hubRoot = first.isDirectory && rule == .huggingFace ? try parent.directory(name) : nil
+        let isHub = rule == .huggingFace
+        guard !isHub || first.isDirectory else { throw CleanFailure.forbidden }
+        var hub = CleanHubCache.Layout()
         var digest = SHA256()
         var count = 0
         var size = CleanSize()
@@ -212,15 +214,32 @@ struct CleanPolicy: Sendable {
             guard info.uid == getuid(), info.mode & 0o022 == 0 || info.isLink else { throw CleanFailure.notOwned }
             guard !info.isImmutable, !info.isDataless else { throw CleanFailure.forbidden }
             if info.isLink {
-                guard let hubRoot, relative.count >= 3, relative[0] == "snapshots" else { throw CleanFailure.forbidden }
+                guard isHub, relative.count >= 3, relative[0] == "snapshots" else { throw CleanFailure.forbidden }
                 let target = try parent.link(name)
-                try Self.requireHubLink(target, from: relative, in: hubRoot)
+                let blob = try CleanHubCache.blobName(target, from: relative)
+                hub.links[relative[1], default: [:]][relative.dropFirst(2).joined(separator: "/")] = blob
                 digest.update(data: Data(target.utf8))
             } else if !info.isFile && !info.isDirectory {
                 throw CleanFailure.forbidden
             }
             if !relative.isEmpty {
                 try Self.requireContents(relative, info: info, for: rule)
+                if isHub {
+                    switch relative[0] {
+                    case "blobs" where info.isFile:
+                        hub.blobs[name] = info.bytes
+                    case "refs" where info.isFile:
+                        let value = String(decoding: try parent.smallFile(name, limit: 64), as: UTF8.self)
+                        hub.refs.append(value.trimmingCharacters(in: .newlines))
+                    case "snapshots" where relative.count == 2:
+                        hub.revisions.append(name)
+                    case "trees" where info.isFile:
+                        let listing = try JSONDecoder().decode(CleanHubCache.Tree.self,
+                            from: parent.smallFile(name, limit: 1_048_576))
+                        hub.trees[String(name.dropLast(5))] = listing
+                    default: break
+                    }
+                }
                 digest.update(data: try encoder.encode(relative))
                 digest.update(data: try encoder.encode(info))
             }
@@ -239,25 +258,9 @@ struct CleanPolicy: Sendable {
         }
 
         try read(parent, name, [], 0)
+        if isHub { try hub.validate() }
         guard try parent.identity(name) == first else { throw CleanFailure.changed }
         return .init(identity: first, descendants: Data(digest.finalize()), size: size, entries: count)
-    }
-
-    private static func requireHubLink(_ target: String, from source: [String], in root: CleanDirectory) throws {
-        guard !target.hasPrefix("/") else { throw CleanFailure.forbidden }
-        var parts = Array(source.dropLast())
-        for name in target.components(separatedBy: "/") {
-            if name == ".." {
-                guard !parts.isEmpty else { throw CleanFailure.forbidden }
-                parts.removeLast()
-            } else if name != "." {
-                guard CleanDirectory.validName(name) else { throw CleanFailure.forbidden }
-                parts.append(name)
-            }
-        }
-        guard parts.count == 2, parts[0] == "blobs", validHubHash(parts[1]) else { throw CleanFailure.forbidden }
-        let blobs = try root.directory("blobs")
-        guard try blobs.identity(parts[1]).isFile else { throw CleanFailure.forbidden }
     }
 
     static func validHubHash(_ name: String) -> Bool {
@@ -277,11 +280,16 @@ struct CleanPolicy: Sendable {
             switch path[0] {
             case "blobs": allowed = path.count == 1 ? info.isDirectory : path.count == 2 && info.isFile &&
                 validHubHash(name) && info.links == 1
-            case "refs": allowed = !info.isLink && (info.isDirectory || info.bytes <= 64)
+            case "refs": allowed = info.isDirectory || (path.count > 1 && info.isFile && info.bytes <= 64 && info.links == 1)
             case "snapshots":
                 allowed = path.count == 1 ? info.isDirectory : CleanRuleID.hex(path[1], length: 40) &&
                     (info.isDirectory || (path.count >= 3 && info.isLink))
-            case ".no_exist": allowed = info.isDirectory || (info.isFile && info.bytes == 0)
+            case "trees":
+                allowed = path.count == 1 ? info.isDirectory : path.count == 2 && info.isFile && info.links == 1 &&
+                    name.hasSuffix(".json") && CleanRuleID.hex(String(name.dropLast(5)), length: 40)
+            case ".no_exist":
+                allowed = path.count == 1 ? info.isDirectory : CleanRuleID.hex(path[1], length: 40) &&
+                    (info.isDirectory || (path.count >= 3 && info.isFile && info.bytes == 0 && info.links == 1))
             default: allowed = false
             }
         case .npm:

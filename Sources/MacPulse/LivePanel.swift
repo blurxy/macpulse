@@ -15,6 +15,16 @@ struct LivePanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            PanelHeader(title: "Live") {
+                EmptyView()
+            } trailing: {
+                Button(action: openClean) {
+                    Label("Clean", systemImage: "internaldrive")
+                        .font(PanelTheme.labelStrong)
+                        .foregroundStyle(Palette.accent)
+                }
+                .buttonStyle(.plain)
+            }
             ScrollView {
                 VStack(spacing: 0) {
                     hero
@@ -54,15 +64,12 @@ struct LivePanel: View {
             HStack {
                 Button { openHistory(nil) } label: { Label("Heat log", systemImage: "list.bullet") }
                 Spacer()
-                Button(action: openClean) { Label("Clean", systemImage: "sparkle") }
-                Spacer()
                 Button(action: openSettings) { Label("Settings…", systemImage: "gearshape") }
                 Spacer()
                 Button(action: quit) { Label("Quit", systemImage: "power") }
             }
-            .buttonStyle(.plain).foregroundStyle(.secondary)
-            .padding(.horizontal, 15).padding(.vertical, 11)
-            .overlay(alignment: .top) { Divider() }
+            .buttonStyle(.plain).font(PanelTheme.labelStrong).foregroundStyle(.secondary)
+            .modifier(PanelFooter())
             .background {
                 GeometryReader { geometry in
                     Color.clear.preference(key: PanelHeight.self, value: [.footer: geometry.size.height])
@@ -71,40 +78,37 @@ struct LivePanel: View {
         }
         .onPreferenceChange(PanelHeight.self) { sizes in
             guard let content = sizes[.content], let footer = sizes[.footer] else { return }
-            resized(content + footer)
+            resized(content + footer + PanelTheme.barHeight)
         }
-        .font(.system(size: 12)).monospacedDigit()
-        .frame(width: 380)
-        .background(.regularMaterial)
+        .font(PanelTheme.body).monospacedDigit()
+        .frame(width: PanelTheme.width)
+        .background(Palette.background)
+        .tint(Palette.accent)
     }
 
     private var hero: some View {
         let hot = live.activeEvent != nil
         let thermal = live.sample?.thermal
         let reading = live.reading
-        let chip = hot ? Color.red : Color.green
         let cpu = reading?.temp.cpuTempAvg
         let gpu = reading?.temp.gpuTempAvg
         let sensor = (gpu ?? -.infinity) > (cpu ?? -.infinity) ? "GPU" : "CPU"
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label(hot ? "Hot for \(duration(live.time.timeIntervalSince(live.activeEvent?.start ?? live.time)))"
-                      : reading == nil ? "Starting" : "Cool", systemImage: hot ? "flame.fill" : "checkmark.circle")
-                    .font(.system(size: 11, weight: .semibold))
-                    .padding(.horizontal, 8).padding(.vertical, 4)
-                    .foregroundStyle(hot ? (scheme == .dark ? Color(red: 1, green: 0.43, blue: 0.39) : .red)
-                                     : scheme == .dark ? .green : Color(red: 0.13, green: 0.47, blue: 0.23))
-                    .background(chip.opacity(0.14), in: Capsule())
+                PanelBadge(label: hot ? "Hot for \(duration(live.time.timeIntervalSince(live.activeEvent?.start ?? live.time)))"
+                           : reading == nil ? "Starting" : "Cool",
+                           symbol: hot ? "flame.fill" : "checkmark.circle",
+                           tint: hot ? Palette.danger(dark: scheme == .dark) : Palette.accent)
                 Spacer()
                 Text("macOS thermal state · \(thermal?.label ?? "—")")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .font(PanelTheme.detail).foregroundStyle(.secondary)
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(Attribution.cause(hot: hot, hasReading: reading != nil,
                                        leaders: live.leaders ?? live.activeEvent?.leaders,
                                        names: live.models.visible(using: config).names(using: config),
                                        gpuBusy: (reading?.gpuLoad ?? 0) >= 0.20))
-                    .font(.system(size: 15, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+                    .font(PanelTheme.title).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if hot { Tag(label: "derived") }
             }
@@ -117,10 +121,9 @@ struct LivePanel: View {
                      points: recentSeries { $0.heatPower }, limit: config.powerW)
             }
         }
-        .padding(14)
-        .background(alignment: .top) {
-            if hot { LinearGradient(colors: [.red.opacity(0.16), .clear], startPoint: .top, endPoint: .bottom) }
-        }
+        .padding(PanelTheme.padding)
+        .modifier(PanelCard(hero: true))
+        .padding(PanelTheme.inset)
     }
 
     private func recentSeries(_ value: (MacmonReading) -> Double?) -> [TracePoint] {
@@ -136,15 +139,14 @@ struct LivePanel: View {
                 Spacer(minLength: 0)
                 Text(threshold).foregroundStyle(.secondary)
             }
-            .lineLimit(1).font(.system(size: 10))
-            Text(value).font(.system(size: 30, weight: .semibold, design: .rounded))
+            .lineLimit(1).font(PanelTheme.detail)
+            Text(value).font(PanelTheme.number)
                 .contentTransition(.identity)
             Trace(points: points, threshold: limit, dot: true)
                 .frame(height: 37)
         }
-        .padding(9).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.card, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.line) }
+        .padding(PanelTheme.padding).frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(PanelCard())
     }
 
     private var split: some View {
@@ -174,13 +176,13 @@ struct LivePanel: View {
                         Spacer(minLength: 2)
                         Text(number(share.watts, suffix: " W", digits: 1)).foregroundStyle(.secondary)
                     }
-                    .font(.system(size: 11)).help(share.label)
+                    .font(PanelTheme.label).help(share.label)
                 }
             }
             if let reading {
                 let accounted = (reading.cpuPower ?? 0) + (reading.gpuPower ?? 0) + (reading.anePower ?? 0)
                 Text("Sensors · CPU \(number(reading.cpuPower, suffix: " W")) · GPU \(number(reading.gpuPower, suffix: " W")) · ANE \(number(reading.anePower, suffix: " W")) · remainder \(number(reading.systemPower.map { max(0, $0 - accounted) }, suffix: " W"))")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .font(PanelTheme.detail).foregroundStyle(.secondary)
             }
         }
     }
@@ -212,8 +214,8 @@ struct LivePanel: View {
                     .rotationEffect(.degrees(-90)).padding(1.25)
                 Text(number(value, suffix: "%")).font(.system(size: 10, weight: .semibold))
             }.frame(width: 37, height: 37)
-            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(color)
-            Text(detail).font(.system(size: 9)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Text(title).font(PanelTheme.labelStrong).foregroundStyle(color)
+            Text(detail).font(PanelTheme.small).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }.frame(maxWidth: .infinity).accessibilityElement(children: .combine)
     }
 
@@ -234,7 +236,7 @@ struct LivePanel: View {
                         Text(model.runtime.rawValue)
                         Spacer()
                         Text("\(bytes(model.resident)) · up \(duration(live.time.timeIntervalSince(model.start)))")
-                    }.font(.system(size: 10)).foregroundStyle(.secondary)
+                    }.font(PanelTheme.detail).foregroundStyle(.secondary)
                     GeometryReader { geometry in
                         Capsule().fill(Palette.track)
                             .overlay(alignment: .leading) {
@@ -265,17 +267,17 @@ struct LivePanel: View {
                 Button { openHistory(event.id) } label: {
                     HStack(alignment: .top, spacing: 8) {
                         Text(event.start.formatted(date: .omitted, time: .shortened))
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .font(PanelTheme.detail).foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("\(config.temperatureUnit.display(event.hottest)) · \(number(event.peak.powerW, suffix: " W"))")
                                 .fontWeight(.semibold)
                             if !event.topNames.isEmpty {
-                                Text(event.topNames.joined(separator: ", ")).font(.system(size: 10))
+                                Text(event.topNames.joined(separator: ", ")).font(PanelTheme.detail)
                                     .foregroundStyle(.secondary).lineLimit(1)
                             }
                         }
                         Spacer()
-                        Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right").font(PanelTheme.small).foregroundStyle(.secondary)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
@@ -285,7 +287,7 @@ struct LivePanel: View {
     private func section<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8, content: content)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14).padding(.vertical, 10)
+            .padding(.horizontal, PanelTheme.inset).padding(.vertical, PanelTheme.padding)
             .overlay(alignment: .top) { Divider().opacity(0.7) }
     }
 }

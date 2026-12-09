@@ -14,6 +14,8 @@ struct CleanRunState: Sendable {
         }
     }
 
+    func free(of slot: SlotKind) -> Bool { slots.map { !$0.contains(slot) } == true }
+
     func appIdle(_ app: AppIdentity) -> Bool {
         guard let executables, slots != nil else { return false }
         return !executables.contains { path in
@@ -148,6 +150,23 @@ struct CleanCatalog: Sendable {
         return true
     }
 
+    enum FileActivity { case idle, open, unavailable }
+
+    func fileActivity(_ location: CleanLocation, until deadline: TimeInterval) -> FileActivity {
+        let budget = min(1.5, deadline - ProcessInfo.processInfo.systemUptime)
+        guard budget > 0, let info = identity(location), info.isFile || info.isDirectory else { return .unavailable }
+        let args = info.isDirectory ? ["-Fn", "+D", location.url.path] : ["-Fn", "--", location.url.path]
+        let result = commands("/usr/sbin/lsof", args, home: home, timeout: budget, limit: 262_144)
+        if result.text.split(separator: "\n").contains(where: {
+            $0.first == "p" && Int32($0.dropFirst()) != nil
+        }) { return .open }
+        // Darwin lsof exits 1 when a selection has no matches. Diagnostics,
+        // a timeout, or an unreadable operand leave coverage unknown.
+        if result.status == 1, result.output.isEmpty, !result.cancelled, !result.timedOut,
+           identity(location) == info { return .idle }
+        return .unavailable
+    }
+
     func recheck(_ object: CleanReviewedObject) throws {
         try policy.revalidate(object)
         let state = context()
@@ -182,21 +201,41 @@ private struct ModelCacheReview {
         }
         let huggingFace = root.name == "hub"
         let owner = huggingFace ? "Hugging Face Hub" : "LM Studio"
-        let active = huggingFace ? !state.idle(["python", "python3", "mlx", "mlx_lm", "rapid-mlx"], slot: .gpuModel) :
-            !state.idle(["lm studio", "lms", "llama", "llama-server", "llmster"], slot: .gpuModel)
         let locations = huggingFace ? catalog.children(root).filter { CleanRuleID.hubName($0.name) } :
-            catalog.children(root).flatMap { catalog.children($0, limit: 32) }.prefix(128).map { $0 }
+            catalog.children(root).flatMap { catalog.children($0, limit: 32).flatMap { catalog.children($0, limit: 32) } }
+                .prefix(128).map { $0 }
         var rows: [CleanCandidate] = []
         for location in locations where ProcessInfo.processInfo.systemUptime < deadline {
             let shape = huggingFace ? try? catalog.policy.inspect(location, rule: .huggingFace, owner: owner,
-                    deadline: min(deadline, ProcessInfo.processInfo.systemUptime + 0.15)) : nil
+                    deadline: min(deadline, ProcessInfo.processInfo.systemUptime + 0.25)) : nil
             let reason: String
-            if active { reason = "A model runtime may be active or its state could not be checked." }
+            if !state.free(of: .gpuModel) { reason = "A GPU workload is active or its state is unavailable." }
             else if huggingFace && shape == nil { reason = "This cache has shared, modified, partial or unverified contents." }
-            else if huggingFace { reason = "The local cache layout does not prove public download provenance." }
-            else { reason = "Imported and downloaded weights use the same layout. Download provenance could not be verified." }
+            else if !huggingFace && !state.idle(Self.studioProcesses, slot: .gpuModel) {
+                reason = "LM Studio or its model server may be active."
+            } else {
+                switch catalog.fileActivity(location, until: deadline) {
+                case .open: reason = "A process has this model open."
+                case .unavailable: reason = "Open-file activity could not be verified."
+                case .idle:
+                    if let shape {
+                        if (try? CleanHubCache.withLocks(for: location, create: false, action: {})) != nil {
+                            rows.append(.init(category: .aiModels, title: location.name, owner: owner, url: location.url,
+                                              size: shape.stamp.size, modified: shape.stamp.identity.modified, risk: .inspect,
+                                              evidence: "Validated Hub download. No open files, download locks, or GPU hold observed.",
+                                              effect: "The Hub downloads these files again when needed.",
+                                              handoff: .huggingFace, objects: [shape]))
+                            continue
+                        }
+                        reason = "A Hub download lock is active or could not be verified."
+                    } else {
+                        reason = "Imported and downloaded weights use the same layout. Download provenance could not be verified."
+                    }
+                }
+            }
             rows.append(.init(category: .aiModels, title: location.name, owner: owner, url: location.url,
-                              size: shape?.stamp.size ?? .init(), modified: catalog.identity(location)?.modified,
+                              size: shape?.stamp.size ?? catalog.identity(location)?.size ?? .init(),
+                              modified: catalog.identity(location)?.modified,
                               risk: .keep, evidence: reason, effect: "Kept in place.",
                               handoff: huggingFace ? .huggingFace : .lmStudio))
         }
@@ -205,6 +244,22 @@ private struct ModelCacheReview {
                                    handoff: huggingFace ? .huggingFace : .lmStudio)]
         }
         return rows
+    }
+
+    private static let studioProcesses = ["lm studio", "lms", "llmster", "llama-server", "lmstudio"]
+    private static let ollamaProcesses = ["ollama", "ollama_llama_server", "ollama_runner"]
+
+    private func ollamaIdle(_ state: CleanRunState, deadline: TimeInterval) -> Bool {
+        let budget = min(0.8, deadline - ProcessInfo.processInfo.systemUptime)
+        guard budget > 0, state.idle(Self.ollamaProcesses, slot: .gpuModel) else { return false }
+        let reply = catalog.commands("/usr/bin/curl", ["-q", "--noproxy", "*", "--fail", "--silent",
+            "--max-time", String(budget), "http://127.0.0.1:11434/api/ps"], home: catalog.home,
+            timeout: budget + 0.05, limit: 65_536)
+        if reply.status == 7, !reply.cancelled, !reply.timedOut { return true }
+        guard reply.succeeded,
+              let payload = (try? JSONSerialization.jsonObject(with: reply.output)) as? [String: Any],
+              let models = payload["models"] as? [Any] else { return false }
+        return models.isEmpty
     }
 
     private struct Manifest: Decodable {
@@ -229,7 +284,9 @@ private struct ModelCacheReview {
 
     private func ollamaRows(_ root: CleanLocation, map: CleanMapRow, state: CleanRunState,
                             deadline: TimeInterval) -> [CleanCandidate] {
-        let busy = !state.idle(["ollama", "ollama_llama_server"], slot: .gpuModel)
+        let blobs = root.child("blobs")
+        let busy = !ollamaIdle(state, deadline: deadline)
+        let partial = catalog.children(blobs).contains { $0.name.contains("-partial") || $0.name.hasSuffix(".incomplete") }
         let base = root.child("manifests")
         let manifests = catalog.children(base, limit: 16)
             .flatMap { catalog.children($0, limit: 32) }
@@ -247,7 +304,6 @@ private struct ModelCacheReview {
             guard let manifest, manifest.schemaVersion == 2 else { continue }
             for name in Set(([manifest.config] + manifest.layers).compactMap(\.filename)) { count[name, default: 0] += 1 }
         }
-        let blobs = root.child("blobs")
         let rows: [CleanCandidate] = parsed.prefix(128).map { location, manifest in
             var size = catalog.identity(location)?.size ?? .init()
             var shared = 0
@@ -260,6 +316,10 @@ private struct ModelCacheReview {
             let name = location.components.suffix(2).joined(separator: ":")
             let reason: String
             if busy { reason = "Ollama or a GPU workload may be active." }
+            else if partial { reason = "An Ollama download is incomplete." }
+            else if catalog.fileActivity(location, until: deadline) == .open {
+                reason = "A process has this manifest open."
+            }
             else if manifest?.schemaVersion != 2 { reason = "The manifest format could not be verified." }
             else if shared > 0 { reason = "\(shared) blobs are shared. The manifest does not prove download provenance." }
             else { reason = "Local creations use this manifest layout too. Download provenance could not be verified." }
@@ -272,10 +332,9 @@ private struct ModelCacheReview {
     }
 
     func recheck(_ object: CleanReviewedObject, state: CleanRunState) throws {
-        if !state.idle(["ollama", "python", "python3", "mlx", "mlx_lm", "lm studio", "lms", "llama-server", "llmster"],
-                       slot: .gpuModel) { throw CleanFailure.locked }
-        // The known stores do not expose a local receipt that differentiates
-        // an import or fine-tune from a download with the same directory shape.
-        throw CleanFailure.unsupported
+        guard object.rule == .huggingFace else { throw CleanFailure.unsupported }
+        guard state.free(of: .gpuModel),
+              catalog.fileActivity(object.location, until: ProcessInfo.processInfo.systemUptime + 1.5) == .idle
+        else { throw CleanFailure.locked }
     }
 }

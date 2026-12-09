@@ -9,7 +9,7 @@ public actor CleanLaunchControl {
 
     public init(directory: URL, isolated: Bool) {
         self.init(directory: directory, home: FileManager.default.homeDirectoryForCurrentUser,
-                  commands: .system, enabled: CleanRelease.liveActionsQualified && !isolated)
+                  commands: .system, enabled: CleanRelease.serviceActionsQualified && !isolated)
     }
 
     init(directory: URL, home: URL, commands: CleanCommandRunner, enabled: Bool) {

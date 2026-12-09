@@ -100,7 +100,7 @@ public actor CleanMaintenance {
     public init(directory: URL, isolated: Bool) {
         self.init(directory: directory, home: FileManager.default.homeDirectoryForCurrentUser, commands: .system,
                   os: ProcessInfo.processInfo.operatingSystemVersion,
-                  qualified: !isolated && CleanRelease.liveActionsQualified, settle: 30)
+                  qualified: !isolated && CleanRelease.serviceActionsQualified, settle: 30)
     }
 
     init(directory: URL, home: URL, commands: CleanCommandRunner, os: OperatingSystemVersion,

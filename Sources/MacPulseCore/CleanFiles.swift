@@ -63,7 +63,7 @@ public struct CleanPathIdentity: Codable, Equatable, Sendable {
     }
 }
 
-final class CleanDirectory {
+final class CleanDirectory: Sendable {
     let fd: Int32
 
     private init(fd: Int32) throws {

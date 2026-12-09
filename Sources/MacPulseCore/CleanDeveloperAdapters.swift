@@ -5,8 +5,8 @@ struct CleanDeveloperAdapters {
     let catalog: CleanCatalog
     var home: URL { catalog.home }
     private let builds = ["xcode", "xcodebuild", "swift", "swiftc", "swift-frontend", "clang", "xcbuild", "xcbbuildservice"]
-    private let javascript = ["node", "npm", "npx", "pnpm", "yarn", "corepack", "bun", "deno"]
-    private let python = ["python", "python3", "pip", "pip3", "uv", "uvx"]
+    private let javascript = ["npm", "npx", "pnpm", "yarn", "corepack"]
+    private let python = ["pip", "pip3", "uv", "uvx"]
 
     func rows(root: CleanLocation, map: CleanMapRow, state: CleanRunState, deadline: TimeInterval) -> [CleanCandidate] {
         switch root.components.joined(separator: "/") {
@@ -16,7 +16,7 @@ struct CleanDeveloperAdapters {
             }
             return ["content-v2", "index-v5"].compactMap { name in
                 let entry = root.child(name)
-                guard catalog.identity(entry)?.isDirectory == true else { return nil }
+                guard catalog.identity(entry)?.isDirectory == true, filesIdle(entry, deadline: deadline) else { return nil }
                 return catalog.candidate(entry, rule: .npm, owner: "npm",
                     evidence: "Default npm content-addressed download cache. No JavaScript writers observed.",
                     effect: "npm fetches needed downloads again. Installed packages stay.", deadline: deadline)
@@ -27,14 +27,15 @@ struct CleanDeveloperAdapters {
             }
             return ["http-v2", "wheels"].flatMap { leaf in
                 catalog.children(root.child(leaf), limit: 16).compactMap { entry in
-                    catalog.candidate(entry, rule: .pip, owner: "pip", title: "pip \(leaf) · \(entry.name)",
+                    guard filesIdle(entry, deadline: deadline) else { return nil }
+                    return catalog.candidate(entry, rule: .pip, owner: "pip", title: "pip \(leaf) · \(entry.name)",
                         evidence: "Default pip cache in a recognized format. No Python installer or build observed.",
                         effect: "Needed downloads or wheel builds repeat at install time.", deadline: deadline)
                 }
             }.orReport(catalog.report(map, owner: "pip", reason: "No complete cache entry could be verified."))
         case "Library/Developer/Xcode/DerivedData":
             guard state.idle(builds, slot: .heavyBuild) else {
-                return [catalog.report(map, owner: "Xcode", reason: "A build or Xcode may be active.", handoff: .xcode)]
+                return [catalog.report(map, owner: "Xcode", reason: "Close Xcode and let active builds finish before reviewing this space.", handoff: .xcode)]
             }
             var rows: [CleanCandidate] = []
             let module = root.child("ModuleCache.noindex")
@@ -62,7 +63,8 @@ struct CleanDeveloperAdapters {
             }
             return catalog.children(root, limit: 64).filter { shutdown.contains($0.name.uppercased()) }.flatMap { device in
                 catalog.children(device, limit: 64).filter { CleanRuleID.rotated($0.name) && catalog.old($0) }.compactMap {
-                    catalog.candidate($0, rule: .simLog, owner: "CoreSimulator",
+                    guard filesIdle($0, deadline: deadline) else { return nil }
+                    return catalog.candidate($0, rule: .simLog, owner: "CoreSimulator",
                         evidence: "Rotated log at least 30 days old for a shutdown simulator.",
                         effect: "The simulator and runtime remain. Older diagnostics are removed.", deadline: deadline)
                 }
@@ -79,10 +81,14 @@ struct CleanDeveloperAdapters {
             return [catalog.report(map, owner: "pnpm", reason: "Installed references cannot be ruled out, including linked projects.",
                                    handoff: .pnpm)]
         case "Library/Caches/Homebrew/downloads":
-            return [catalog.report(map, owner: "Homebrew", reason: "Current installed formula or cask references could not be ruled out.",
+            return [catalog.report(map, owner: "Homebrew", reason: state.idle(["brew", "homebrew"], slot: .heavyBuild)
+                ? "Current installed formula or cask references could not be ruled out."
+                : "Wait for Homebrew and active builds to finish.",
                                    handoff: .homebrew)]
         case ".cache/uv", "Library/Caches/uv":
-            return [catalog.report(map, owner: "uv", reason: "Exclusive access and independent downloads could not be verified.",
+            return [catalog.report(map, owner: "uv", reason: state.idle(["uv", "uvx"], slot: .heavyBuild)
+                ? "Exclusive access and independent downloads could not be verified."
+                : "Wait for uv and active builds to finish.",
                                    handoff: .uv)]
         case "Library/Caches/Yarn":
             guard state.idle(javascript), let path = qualifiedYarn(berry: false),
@@ -92,7 +98,8 @@ struct CleanDeveloperAdapters {
             }
             let version = root.child((path as NSString).lastPathComponent)
             return catalog.children(version, limit: 48).compactMap { entry in
-                catalog.candidate(entry, rule: .yarnClassic, owner: "Yarn",
+                guard filesIdle(entry, deadline: deadline) else { return nil }
+                return catalog.candidate(entry, rule: .yarnClassic, owner: "Yarn",
                    evidence: "Configured Yarn classic global cache and no JavaScript writer observed.",
                    effect: "Yarn may need to download packages again.", deadline: deadline)
             }.orReport(catalog.report(map, owner: "Yarn", reason: "No independent Yarn classic cache entry was verified."))
@@ -101,7 +108,7 @@ struct CleanDeveloperAdapters {
                 return [catalog.report(map, owner: "Yarn", reason: "The default Berry global cache or writer state could not be verified.")]
             }
             return catalog.children(root, limit: 128).compactMap { entry in
-                guard catalog.identity(entry)?.isFile == true, validZip(entry) else { return nil }
+                guard catalog.identity(entry)?.isFile == true, validZip(entry), filesIdle(entry, deadline: deadline) else { return nil }
                 return catalog.candidate(entry, rule: .yarnBerry, owner: "Yarn",
                            evidence: "Configured Yarn global archive cache. No JavaScript writer observed.",
                            effect: "Yarn may need to download packages again.", deadline: deadline)
@@ -113,6 +120,7 @@ struct CleanDeveloperAdapters {
 
     func recheck(_ object: CleanReviewedObject, state: CleanRunState) throws {
         let loc = object.location
+        guard filesIdle(loc, deadline: ProcessInfo.processInfo.systemUptime + 1.5) else { throw CleanFailure.locked }
         switch object.rule {
         case .xcodeBuild:
             guard state.idle(builds, slot: .heavyBuild) else { throw CleanFailure.locked }
@@ -137,8 +145,13 @@ struct CleanDeveloperAdapters {
         }
     }
 
+    private func filesIdle(_ location: CleanLocation, deadline: TimeInterval) -> Bool {
+        catalog.fileActivity(location, until: deadline) == .idle
+    }
+
     private func xcodeCandidate(_ path: CleanLocation, title: String, deadline: TimeInterval) -> CleanCandidate? {
-        catalog.candidate(path, rule: .xcodeBuild, owner: "Xcode", title: title,
+        guard filesIdle(path, deadline: deadline) else { return nil }
+        return catalog.candidate(path, rule: .xcodeBuild, owner: "Xcode", title: title,
             evidence: "Xcode-owned derived build output. No active build or build slot observed.",
             effect: "Xcode rebuilds this output when the project is built again.", deadline: deadline)
     }

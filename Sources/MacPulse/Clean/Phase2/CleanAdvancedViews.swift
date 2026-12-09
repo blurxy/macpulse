@@ -43,16 +43,12 @@ enum CleanAdvancedPage: String, CaseIterable, Identifiable {
 struct CleanAdvancedViews: View {
     @ObservedObject var session: CleanAdvancedSession
     @State var page: CleanAdvancedPage = .overview
+    var expanded = false
     var close: () -> Void
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var confirmQuit: CleanProcessRecord?
     @State private var confirmDistribution: CleanSecurityItem?
     @State private var confirmPreference: (CleanPreferenceKey, CleanPreferenceValue)?
     @State private var confirmRestore = false
-
-    private var palette: CleanAdvancedPalette { .init(dark: scheme == .dark, increasedContrast: contrast == .increased) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -63,17 +59,17 @@ struct CleanAdvancedViews: View {
                     if let notice = session.notice { row("Review status", notice, symbol: "exclamationmark.circle") }
                     content
                 }
-                .padding(14)
+                .padding(PanelTheme.inset)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .id(page)
             footer
         }
-        .frame(width: 380)
-        .frame(maxHeight: 590)
-        .background(palette.background)
-        .foregroundStyle(palette.text)
-        .font(.body)
+        .frame(minWidth: PanelTheme.width, maxWidth: expanded ? .infinity : PanelTheme.width)
+        .frame(maxHeight: expanded ? .infinity : PanelTheme.height)
+        .background(Palette.background)
+        .font(PanelTheme.body)
+        .tint(Palette.accent)
         .alert("Quit \(confirmQuit?.name ?? "app")?", isPresented: presented({ confirmQuit = nil }, get: { confirmQuit != nil })) {
             Button("Quit app", role: .destructive) {
                 if let item = confirmQuit { Task { await session.quit(item) } }
@@ -111,55 +107,32 @@ struct CleanAdvancedViews: View {
     }
 
     private var header: some View {
-        HStack {
-            Button {
+        PanelHeader(title: page.rawValue) {
+            PanelBack(title: page == .overview ? "Clean" : "Back") {
                 if page == .overview { close() } else { page = .overview }
-            } label: {
-                Label(page == .overview ? "Clean" : "Advanced", systemImage: "chevron.left")
-                    .font(.system(size: 12, weight: .medium))
-                    .frame(minHeight: 44)
             }
-            .buttonStyle(.plain)
-            Spacer()
-            Text(page.rawValue).font(.system(size: 15, weight: .semibold)).accessibilityAddTraits(.isHeader)
-            Spacer()
-            Image(systemName: page.symbol).foregroundStyle(palette.accent).accessibilityHidden(true)
-                .frame(width: 28)
+        } trailing: {
+            EmptyView()
         }
-        .padding(.horizontal, 14)
-        .background(palette.bar)
-        .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
     }
 
     private var hero: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(heroTitle).font(.system(size: 26, weight: .semibold, design: .rounded))
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(page.detail).font(.callout).foregroundStyle(palette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: PanelTheme.gap) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(heroTitle).font(PanelTheme.title)
+                Text(page.detail).font(PanelTheme.label).foregroundStyle(.secondary)
             }
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            CleanAdvancedRing(symbol: page.symbol, active: session.pageInProgress == page,
-                              animated: !reduceMotion, palette: palette)
-                .accessibilityHidden(true)
+            PanelRing(symbol: page.symbol, active: session.pageInProgress == page)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 122)
-        .background {
-            RoundedRectangle(cornerRadius: 16).fill(palette.hero)
-            CleanCircuitArt().stroke(palette.accent.opacity(0.19), lineWidth: 1)
-                .frame(width: 216)
-                .frame(maxWidth: .infinity, alignment: .trailing)
-                .accessibilityHidden(true)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(palette.border) }
+        .padding(PanelTheme.padding)
+        .modifier(PanelCard(hero: true))
     }
 
     private var heroTitle: String {
         switch page {
-        case .overview: return "MacPulse Clean"
+        case .overview: return "On-demand reviews"
         case .security:
             return session.security.map { "\($0.items.count) items reviewed" } ?? "Protection on this Mac"
         case .memory:
@@ -192,28 +165,19 @@ struct CleanAdvancedViews: View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
                 Image(systemName: destination.symbol).font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(Palette.accent)
                 Spacer()
                 Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(palette.secondary)
+                    .foregroundStyle(.secondary)
             }
-            Text(destination.rawValue).font(.system(size: 13, weight: .semibold))
-            Text(destination.detail).font(.system(size: 11)).foregroundStyle(palette.secondary)
+            Text(destination.rawValue).font(PanelTheme.labelStrong)
+            Text(destination.detail).font(PanelTheme.label).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(11)
-        .frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
-        .background {
-            RoundedRectangle(cornerRadius: 12).fill(palette.card)
-            RadialGradient(colors: [palette.accent.opacity(0.15), .clear], center: .topTrailing,
-                           startRadius: 2, endRadius: 95)
-            CleanCircuitArt().stroke(palette.accent.opacity(0.14), lineWidth: 1)
-                .frame(width: 78, height: 60)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                .accessibilityHidden(true)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border) }
+        .padding(PanelTheme.padding)
+        .frame(maxWidth: .infinity, minHeight: 108, alignment: .topLeading)
+        .modifier(PanelCard())
+        .contentShape(RoundedRectangle(cornerRadius: PanelTheme.radius))
         .accessibilityElement(children: .combine)
     }
 
@@ -240,15 +204,15 @@ struct CleanAdvancedViews: View {
                                 .disabled(session.pageInProgress != nil)
                         }
                     }
-                    .font(.caption)
-                    .foregroundStyle(palette.secondary)
+                    .font(PanelTheme.detail)
+                    .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.top, 7)
                 } label: {
                     rowContents(item.label, "\(item.scope.rawValue) · \(item.signing.rawValue)", symbol: "app")
                 }
-                .padding(9)
-                .background(palette.card, in: RoundedRectangle(cornerRadius: 10))
+                .padding(PanelTheme.padding)
+                .modifier(PanelCard())
             }
         } else {
             row("Apple protection and installed apps", "Review local definitions, receipts and startup items on demand.",
@@ -294,11 +258,11 @@ struct CleanAdvancedViews: View {
                             .accessibilityLabel("Quit \(process.name)")
                     }
                 }
-                .padding(9)
-                .background(palette.card, in: RoundedRectangle(cornerRadius: 10))
+                .padding(PanelTheme.padding)
+                .modifier(PanelCard())
             }
             Text("Process measurements can include shared memory. Quitting an app may change pressure and swap after a delay.")
-                .font(.caption).foregroundStyle(palette.secondary)
+                .font(PanelTheme.detail).foregroundStyle(.secondary)
         } else {
             row("Measure current conditions", "Refresh to see process footprints and available swap readings.", symbol: "gauge.with.dots.needle.50percent")
         }
@@ -344,8 +308,8 @@ struct CleanAdvancedViews: View {
                     Button(value == .on ? "Turn off…" : "Turn on…") { confirmPreference = (key, value) }
                 }
             }
-            .padding(10)
-            .background(palette.card, in: RoundedRectangle(cornerRadius: 10))
+            .padding(PanelTheme.padding)
+            .modifier(PanelCard())
         }
         if session.undoPreference != nil {
             Button("Restore original preference…") { confirmRestore = true }
@@ -383,44 +347,40 @@ struct CleanAdvancedViews: View {
         HStack(spacing: 10) {
             if session.pageInProgress == page {
                 ProgressView().controlSize(.small).accessibilityLabel("Review in progress")
-                Text("Reviewing").font(.callout)
+                Text("Reviewing").font(PanelTheme.body)
                 Spacer()
                 Button("Cancel") { session.cancelReview() }.keyboardShortcut(.cancelAction)
             } else {
                 switch page {
                 case .overview:
                     Label("Reviews run on request", systemImage: "checkmark.circle")
-                        .foregroundStyle(palette.secondary).font(.caption)
+                        .foregroundStyle(.secondary).font(PanelTheme.detail)
                     Spacer()
                 case .updates:
                     Spacer()
                     Button("Open App Store") { NSWorkspace.shared.open(CleanUpdateInventory.appStoreUpdates) }
-                        .buttonStyle(.borderedProminent).tint(palette.action)
+                        .buttonStyle(.borderedProminent).tint(Palette.accent)
                 default:
                     Spacer()
                     Button("Refresh review") { session.refresh(page) }
-                        .buttonStyle(.borderedProminent).tint(palette.action)
+                        .buttonStyle(.borderedProminent).tint(Palette.accent)
                         .disabled(session.pageInProgress != nil)
                 }
             }
         }
-        .frame(minHeight: 44)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 3)
-        .background(palette.bar)
-        .overlay(alignment: .top) { Rectangle().fill(palette.border).frame(height: 1) }
+        .modifier(PanelFooter())
     }
 
     private func rowContents(_ title: String, _ detail: String, symbol: String) -> some View {
         HStack(alignment: .top, spacing: 9) {
             Image(systemName: symbol)
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(palette.accent)
+                .foregroundStyle(Palette.accent)
                 .frame(width: 22)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.system(size: 13, weight: .semibold))
-                Text(detail).font(.system(size: 11)).foregroundStyle(palette.secondary)
+                Text(title).font(PanelTheme.labelStrong)
+                Text(detail).font(PanelTheme.label).foregroundStyle(.secondary)
             }
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -429,21 +389,19 @@ struct CleanAdvancedViews: View {
     }
 
     private func row(_ title: String, _ detail: String, symbol: String) -> some View {
-        rowContents(title, detail, symbol: symbol).padding(10)
-            .background(palette.card, in: RoundedRectangle(cornerRadius: 10))
-            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border) }
+        rowContents(title, detail, symbol: symbol).padding(PanelTheme.padding)
+            .modifier(PanelCard())
     }
 
     private func linkRow(_ title: String, _ detail: String, symbol: String, url: URL) -> some View {
         Button { NSWorkspace.shared.open(url) } label: {
             HStack {
                 rowContents(title, detail, symbol: symbol)
-                Image(systemName: "arrow.up.right").font(.caption).accessibilityHidden(true)
+                Image(systemName: "arrow.up.right").font(PanelTheme.detail).accessibilityHidden(true)
             }
-            .padding(10)
+            .padding(PanelTheme.padding)
             .frame(minHeight: 44)
-            .background(palette.card, in: RoundedRectangle(cornerRadius: 10))
-            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border) }
+            .modifier(PanelCard())
         }
         .buttonStyle(.plain)
     }
@@ -468,86 +426,6 @@ struct CleanAdvancedViews: View {
         case 1: return "Elevated pressure"
         case 2, 4: return "High pressure"
         default: return "Pressure unavailable"
-        }
-    }
-}
-
-private struct CleanAdvancedPalette {
-    let dark: Bool
-    let increasedContrast: Bool
-
-    var background: Color { dark ? rgb(0x151525) : rgb(0xf6f4fc) }
-    var bar: Color { dark ? rgb(0x19182b) : rgb(0xfcfbff) }
-    var card: Color { dark ? rgb(0x20223a) : .white }
-    var border: Color {
-        if increasedContrast { return dark ? rgb(0x8a84a9) : rgb(0x736885) }
-        return dark ? rgb(0x383752) : rgb(0xd9d5ea)
-    }
-    var text: Color { dark ? rgb(0xf6f4ff) : rgb(0x201a32) }
-    var secondary: Color { dark ? rgb(0xc2bcd9) : rgb(0x514966) }
-    var accent: Color { dark ? rgb(0xc9a5ff) : rgb(0x6334b8) }
-    var teal: Color { dark ? rgb(0x6adcce) : rgb(0x007d72) }
-    var action: Color { dark ? rgb(0x6745c7) : rgb(0x5130ac) }
-
-    var hero: LinearGradient {
-        LinearGradient(colors: dark ? [rgb(0x322657), rgb(0x1b2543)] : [rgb(0xe5d9ff), rgb(0xe0eeff)],
-                       startPoint: .topLeading, endPoint: .bottomTrailing)
-    }
-
-    private func rgb(_ hex: UInt32) -> Color {
-        Color(red: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255,
-              blue: Double(hex & 255) / 255)
-    }
-}
-
-private struct CleanCircuitArt: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        for index in 0..<5 {
-            let y = rect.height * (0.15 + CGFloat(index) * 0.18)
-            let offset = CGFloat(index % 3) * rect.width * 0.15
-            path.move(to: CGPoint(x: rect.maxX, y: y))
-            path.addLine(to: CGPoint(x: rect.width * 0.62 - offset, y: y))
-            path.addLine(to: CGPoint(x: rect.width * 0.50 - offset, y: y + rect.height * 0.14))
-            let end = CGPoint(x: rect.width * 0.30 - offset, y: y + rect.height * 0.14)
-            path.addLine(to: end)
-            path.addEllipse(in: CGRect(x: end.x - 2, y: end.y - 2, width: 4, height: 4))
-        }
-        return path
-    }
-}
-
-private struct CleanAdvancedRing: View {
-    let symbol: String
-    let active: Bool
-    let animated: Bool
-    let palette: CleanAdvancedPalette
-
-    var body: some View {
-        Group {
-            if active && animated {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-                    ring(angle: context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.35) * 360 / 1.35)
-                }
-            } else {
-                ring(angle: -45)
-            }
-        }
-        .frame(width: 86, height: 86)
-    }
-
-    private func ring(angle: Double) -> some View {
-        ZStack {
-            Circle().fill(RadialGradient(colors: [palette.accent.opacity(0.29), .clear], center: .center,
-                                         startRadius: 10, endRadius: 47))
-            Circle().strokeBorder(palette.accent.opacity(0.20), lineWidth: 6)
-            Circle().trim(from: 0, to: active ? 0.26 : 0.71)
-                .stroke(AngularGradient(colors: [palette.teal, palette.accent, palette.teal], center: .center),
-                        style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                .rotationEffect(.degrees(angle))
-                .padding(4)
-                .shadow(color: palette.accent.opacity(0.56), radius: 6)
-            Image(systemName: symbol).font(.system(size: 28, weight: .semibold)).foregroundStyle(palette.accent)
         }
     }
 }
