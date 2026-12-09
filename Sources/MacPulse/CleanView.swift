@@ -49,6 +49,7 @@ struct CleanView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if let message = session.message { notice(message, error: session.phase == .error) }
+                    if onOverview && session.showsDiskAccess && !isWorking { diskAccessCard }
                     if session.loadingDetail && !onOverview { ProgressView().controlSize(.small) }
                     content
                 }
@@ -78,7 +79,7 @@ struct CleanView: View {
                     Spacer()
                     Button("Cancel") { session.confirmation = nil }.keyboardShortcut(.cancelAction)
                     Button(request.actionTitle) { session.confirm(request) }
-                        .buttonStyle(.borderedProminent).tint(Palette.accent)
+                        .buttonStyle(.borderedProminent).tint(request.id == "empty-trash" || request.id == "native-cleanup" ? danger : Palette.accent)
                 }
             }
             .padding(22)
@@ -135,6 +136,7 @@ struct CleanView: View {
                 }
             }
         case .map: storageMap
+        case .largeFiles: largeFiles
         case .uninstall: uninstall
         case .login: login
         case .maintenance: maintenance
@@ -196,6 +198,8 @@ struct CleanView: View {
     private var results: some View {
         VStack(alignment: .leading, spacing: PanelTheme.gap) {
             resultsHero
+            trashCard
+            quietButton("Large files", symbol: "doc.text.magnifyingglass") { session.browse(.largeFiles) }
             quietButton("Advanced tools", symbol: "slider.horizontal.3") { session.browse(.advanced) }
             if session.stale { notice("Previous scan. Scan again before selecting items.", error: false) }
             if let snapshot, snapshot.coverage.partial {
@@ -208,27 +212,17 @@ struct CleanView: View {
                 quietButton("Storage map", symbol: "chart.pie") { session.browse(.map) }
             }
             categoryGrid(preview: false)
-            Label("Trash continues using disk space until you empty it in Finder.",
-                  systemImage: "trash")
-                .font(PanelTheme.label).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 3)
             toolLinks
         }
     }
 
     private var resultsHero: some View {
         let eligible = snapshot?.candidateBytes ?? 0
-        let held = snapshot?.candidates.filter { !$0.selectable && $0.size.allocated > 0 }
-            .max(by: { $0.size.allocated < $1.size.allocated })
-        let headline = eligible > 0 ? bytes(eligible) : (held.map { bytes($0.size.allocated) } ?? "No items ready")
-        let caption = eligible > 0 ? "Potentially reclaimable" : (held.map { row in
-            row.category == .aiModels && row.evidence.contains("has this model open")
-                ? "Model in use" : "Held · " + row.owner
-        } ?? "Scan results")
+        let headline = bytes(eligible)
+        let caption = "Potentially reclaimable"
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 5) {
-                Label("Home storage", systemImage: "internaldrive")
+                Label(snapshot?.fullDiskAccess == true ? "Data volume" : "Storage", systemImage: "internaldrive")
                     .font(PanelTheme.labelStrong).foregroundStyle(.secondary)
                 Text(headline)
                     .font(PanelTheme.number)
@@ -238,10 +232,6 @@ struct CleanView: View {
                     .minimumScaleFactor(0.74)
                     .accessibilityLabel(headline + ", " + caption)
                 Text(caption).font(.system(size: 13, weight: .semibold))
-                if eligible == 0, let held {
-                    Text(held.evidence).font(PanelTheme.label).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
                 Text("\(bytes(snapshot?.volume.disk?.freeBytes)) available now")
                     .font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.accent)
             }
@@ -252,6 +242,46 @@ struct CleanView: View {
         }
         .padding(PanelTheme.padding)
         .modifier(PanelCard(hero: true))
+    }
+
+    private var diskAccessCard: some View {
+        VStack(alignment: .leading, spacing: PanelTheme.gap) {
+            Label("Full Disk Access", systemImage: "lock.shield").font(PanelTheme.labelStrong)
+            Text("Allow MacPulse in System Settings to map the Data volume and measure Trash.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                quietButton("Open System Settings", symbol: "gear") { session.openDiskAccessSettings() }
+                Spacer()
+                Button("Later") { session.dismissDiskAccess() }.buttonStyle(.plain).foregroundStyle(.secondary)
+            }
+        }.padding(PanelTheme.padding).modifier(PanelCard())
+    }
+
+    private var trashCard: some View {
+        HStack {
+            Label("Trash · " + (snapshot?.trashBytes.map { bytes($0) } ?? "Size unavailable"), systemImage: "trash")
+                .font(PanelTheme.labelStrong)
+            Spacer()
+            if session.fullDiskAccess {
+                quietButton("Empty Trash", symbol: "trash.slash") { session.confirmation = .emptyTrash }
+                    .disabled(!session.writesEnabled || session.stale || snapshot?.trashBytes == 0)
+            } else {
+                Button("Disk Access") { session.openDiskAccessSettings() }.buttonStyle(.link)
+            }
+        }.padding(PanelTheme.padding).modifier(PanelCard())
+    }
+
+    private var largeFiles: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            heading("Large files")
+            Text("Largest files and folders over 500 MB. Select only the items you want to move to Trash.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if session.stale { notice("Run a fresh scan before selecting items.", error: false) }
+            if snapshot?.largeFiles.isEmpty != false {
+                Text("No large files found in the areas scanned.").foregroundStyle(.secondary)
+            }
+            ForEach(snapshot?.largeFiles ?? []) { row in candidate(row, large: true) }
+        }
     }
 
     private func categoryGrid(preview: Bool) -> some View {
@@ -314,7 +344,7 @@ struct CleanView: View {
         }
     }
 
-    private func candidate(_ row: CleanCandidate) -> some View {
+    private func candidate(_ row: CleanCandidate, large: Bool = false) -> some View {
         let title = row.handoff == .huggingFace && row.title.hasPrefix("models--")
             ? row.title.components(separatedBy: "--").last ?? row.title : row.title
         return DisclosureGroup {
@@ -324,9 +354,10 @@ struct CleanView: View {
                 }
                 Text("\(bytes(row.size.allocated)) allocated · \(bytes(row.size.logical)) logical").font(PanelTheme.label)
                 if let date = row.modified { Text("Modified \(date.formatted(date: .abbreviated, time: .shortened))").font(PanelTheme.label) }
+                if row.sharedBytes > 0 { Text("\(bytes(row.sharedBytes)) in the shared blob store").font(PanelTheme.label) }
                 Text(row.evidence)
                 Text(row.effect)
-                if row.selectable { Text("Restore works while the item stays in Trash and its original path is available.") }
+                if row.selectable && row.native == nil { Text("Restore works while the item stays in Trash and its original path is available.") }
                 HStack {
                     quietButton("Reveal", symbol: "folder") { session.reveal(row.url) }
                     quietButton("Preview", symbol: "eye") { session.preview(row.url) }
@@ -344,13 +375,19 @@ struct CleanView: View {
                     Spacer(minLength: 6)
                     Text(bytes(row.size.allocated)).font(PanelTheme.labelStrong).monospacedDigit()
                 }
-                PanelBadge(label: row.risk.label + " · " + row.owner, symbol: riskIcon(row.risk),
-                           tint: riskColor(row.risk))
+                if large {
+                    Text(row.lastOpened.map { "Last opened " + $0.formatted(date: .abbreviated, time: .omitted) } ?? "Last opened unavailable")
+                        .font(PanelTheme.label).foregroundStyle(.secondary)
+                    if !row.selectable { Text("View only").font(PanelTheme.label).foregroundStyle(.secondary) }
+                } else {
+                    PanelBadge(label: row.risk.label + " · " + row.owner, symbol: riskIcon(row.risk),
+                               tint: riskColor(row.risk))
+                }
                 if row.selectable && (renderingFixture || row.qualifiesForLiveMove) {
                     Toggle("Select \(title)", isOn: Binding(
                         get: { session.selection.contains(row.id) },
                         set: { _ in session.toggle(row) }
-                    )).toggleStyle(.checkbox).disabled(session.stale)
+                    )).toggleStyle(.checkbox).disabled(session.stale || (!renderingFixture && !session.writesEnabled))
                 }
             }
         }
@@ -361,7 +398,7 @@ struct CleanView: View {
     private var cleaning: some View {
         let progress = session.operationProgress
         return VStack(alignment: .leading, spacing: 14) {
-            statusTile("Moving to Trash", symbol: "trash.fill", tint: Palette.accent,
+            statusTile(session.runningAction ?? "Moving to Trash", symbol: "trash.fill", tint: Palette.accent,
                        detail: progress?.current ?? "Checking the reviewed selection")
             if let progress, progress.count > 0 {
                 ProgressView(value: Double(progress.processed), total: Double(progress.count))
@@ -563,7 +600,7 @@ struct CleanView: View {
     }
 
     private var showsFooter: Bool {
-        onOverview || (session.page == .uninstall && session.uninstall != nil)
+        onOverview || session.page == .largeFiles || (session.page == .uninstall && session.uninstall != nil)
     }
 
     private var footer: some View {
@@ -584,8 +621,11 @@ struct CleanView: View {
             .font(PanelTheme.label)
             Spacer(minLength: 0)
             if !onOverview || session.phase == .review {
-                primary("Move to Trash", symbol: "trash") { session.confirmation = .trash }
-                    .disabled(!session.canMoveSelection)
+                primary(session.usesNativeCleanup ? "Run cleanup" : "Move to Trash",
+                        symbol: session.usesNativeCleanup ? "gearshape" : "trash") {
+                    session.confirmation = session.usesNativeCleanup ? .native : .trash
+                }
+                .disabled(!session.canMoveSelection)
             } else {
                 switch session.phase {
                 case .idle:

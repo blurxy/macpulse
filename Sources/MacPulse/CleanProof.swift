@@ -108,6 +108,54 @@ enum CleanProof {
         try encoded.write(to: data.appendingPathComponent("live-proof.json"), options: .atomic)
     }
 
+    static func renderV2(in destination: URL, data: URL) async throws {
+        let files = FileManager.default
+        try files.createDirectory(at: destination, withIntermediateDirectories: true)
+        try files.createDirectory(at: data, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let session = CleanSession(directory: data, isolated: true)
+        session.scan()
+        while session.phase == .scanning { try await Task.sleep(for: .milliseconds(100)) }
+        guard let snapshot = session.snapshot else { throw CleanFailure.unavailable }
+        let fixture = data.appendingPathComponent("Example")
+        let example: ScanSnapshot?
+        if files.fileExists(atPath: fixture.path) {
+            example = try await CleanScanner(home: fixture, directory: data).scan()
+        } else {
+            example = nil
+        }
+        for scheme: ColorScheme in [.dark, .light] {
+            session.phase = .idle
+            session.showsDiskAccess = true
+            try capture(session, scheme: scheme, named: "disk-access", in: destination, fixture: true)
+            session.showsDiskAccess = false
+            session.phase = .results
+            session.snapshot = snapshot
+            try capture(session, scheme: scheme, named: "results", in: destination, fixture: true)
+            if let example {
+                session.snapshot = example
+                session.browse(.largeFiles)
+                try capture(session, scheme: scheme, named: "large-files", in: destination, fixture: true)
+                session.homePage()
+            }
+        }
+        let dataReport: [String: Any] = [
+            "mapped": snapshot.volume.mappedBytes,
+            "headline": snapshot.candidateBytes,
+            "rules": snapshot.reclaimableByRule,
+            "largeReviewed": snapshot.largeFiles.count,
+            "hubSharedStorage": snapshot.map.first { $0.title == "Hugging Face shared blobs" }?.size.allocated ?? 0,
+            "hubRowsWithSharedStorage": snapshot.candidates.filter { $0.sharedBytes > 0 }.count,
+            "categories": CleanCategory.allCases.reduce(into: [String: Int64]()) { result, category in
+                result[category.rawValue] = snapshot.candidateBytes(in: category)
+            },
+            "coverage": snapshot.coverage.reasons.map(\.rawValue).sorted(),
+            "trash": snapshot.trashBytes.map { $0 as Any } ?? NSNull(),
+            "fullDiskAccess": snapshot.fullDiskAccess
+        ]
+        let encoded = try JSONSerialization.data(withJSONObject: dataReport, options: [.prettyPrinted, .sortedKeys])
+        try encoded.write(to: data.appendingPathComponent("clean-v2-readonly.json"), options: .atomic)
+    }
+
     private static func capture(_ session: CleanSession, scheme: ColorScheme, named name: String, in destination: URL,
                                 fixture: Bool = false) throws {
         try captureView(CleanView(session: session, goLive: {}, expand: {}, renderingFixture: fixture),

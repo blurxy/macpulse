@@ -3,7 +3,7 @@ import Foundation
 
 public enum CleanRelease {
     // Record native Trash qualification for each enabled rule in the release report.
-    static let qualifiedTrashRules: Set<CleanRuleID> = [.appLog, .huggingFace]
+    static let qualifiedTrashRules: Set<CleanRuleID> = [.appLog, .huggingFace, .cacheLeaf, .browserAutomation, .largeFile, .derivedData]
     public static var liveActionsQualified: Bool { !qualifiedTrashRules.isEmpty }
     public static let serviceActionsQualified = false
     public static let advancedProcessActionsQualified = false
@@ -28,8 +28,8 @@ public struct ReviewedSelection: Sendable {
     let rows: [CleanCandidate]
 
     public init(snapshot: ScanSnapshot, selected: Set<UUID>, confirmedAt: Date = .now) throws {
-        let rows = snapshot.candidates.filter { selected.contains($0.id) }
-        guard !rows.isEmpty, rows.count == selected.count, rows.allSatisfy(\.selectable),
+        let rows = (snapshot.candidates + snapshot.largeFiles).filter { selected.contains($0.id) }
+        guard !rows.isEmpty, rows.count == selected.count, rows.allSatisfy({ $0.selectable && $0.native == nil }),
               (0...300).contains(confirmedAt.timeIntervalSince(snapshot.scannedAt)) else { throw CleanFailure.changed }
         var paths: [URL] = []
         for row in rows {
@@ -116,11 +116,11 @@ public actor CleanExecutor {
     enum Checkpoint: Sendable { case intent, staged, trashed, restored }
     struct Interrupted: Error {}
     private let checkpoint: (@Sendable (Checkpoint) throws -> Void)?
-    private let home: URL
+    let home: URL
     let store: CleanStore
     private let enabled: Bool
     private let trash: CleanTrash
-    private let isolated: Bool
+    let isolated: Bool
     let fixtureValidation: (@Sendable (CleanReviewedObject) throws -> Void)?
 
     public init(directory: URL, home: URL = FileManager.default.homeDirectoryForCurrentUser, isolated: Bool) {
@@ -382,7 +382,7 @@ public actor CleanExecutor {
         try journal.append(event.transition(.restored))
     }
 
-    private func reconcile(_ journal: CleanJournal, policy: CleanPolicy) throws {
+    func reconcile(_ journal: CleanJournal, policy: CleanPolicy) throws {
         for event in CleanJournal.active(try journal.read()) {
             guard let item = event.item, let object = event.reviewed,
                   object.rule.accepts(object.location, home: home) else { throw CleanFailure.incomplete }

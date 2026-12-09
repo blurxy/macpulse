@@ -18,11 +18,18 @@ MainActor.assumeIsolated {
         exit(0)
     }
 
-    if let destination = option("--render-clean-live"), let data = option("--data-directory") {
+    if let destination = option("--render-clean-v2") ?? option("--render-clean-live"),
+       let data = option("--data-directory") {
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
         Task { @MainActor in
-            do { try await CleanProof.renderLive(in: destination, data: data) }
+            do {
+                if arguments.contains("--render-clean-v2") {
+                    try await CleanProof.renderV2(in: destination, data: data)
+                } else {
+                    try await CleanProof.renderLive(in: destination, data: data)
+                }
+            }
             catch {
                 FileHandle.standardError.write(Data("Live Clean proof failed.\n".utf8))
                 exit(1)

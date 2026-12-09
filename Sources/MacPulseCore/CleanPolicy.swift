@@ -3,6 +3,10 @@ import Darwin
 import Foundation
 
 enum CleanRuleID: String, Codable, CaseIterable, Sendable {
+    case cacheLeaf = "app_cache.v2"
+    case browserAutomation = "browser_automation_cache.v2"
+    case largeFile = "large_home_file.v2"
+    case derivedData = "xcode_derived_data.v2"
     case sparkle = "sparkle_download.v1"
     case appLog = "app_rotated_log.v1"
     case ollamaManifest = "ollama_manifest.v1"
@@ -27,9 +31,9 @@ enum CleanRuleID: String, Codable, CaseIterable, Sendable {
     var category: CleanCategory {
         switch self {
         case .ollamaManifest, .ollamaBlob, .huggingFace, .lmStudio: return .aiModels
-        case .xcodeBuild, .simLog, .npm, .pnpm, .yarnClassic, .yarnBerry, .homebrew, .pip, .uv: return .developer
+        case .derivedData, .xcodeBuild, .simLog, .npm, .pnpm, .yarnClassic, .yarnBerry, .homebrew, .pip, .uv: return .developer
         case .application, .appData, .appCache, .appContainer, .launchAgent: return .appLeftovers
-        case .sparkle, .appLog: return .systemData
+        case .cacheLeaf, .browserAutomation, .largeFile, .sparkle, .appLog: return .systemData
         }
     }
 
@@ -45,6 +49,22 @@ enum CleanRuleID: String, Codable, CaseIterable, Sendable {
         }
         guard location.root.path == home.path else { return false }
         switch self {
+        case .largeFile:
+            let components = p.map(CleanBoundary.key)
+            guard let first = components.first, !["library", "applications", "public"].contains(first),
+                  !components.contains(where: { $0.hasPrefix(".") }) else { return false }
+            return p.count > 1 || !["downloads", "movies", "pictures", "music"].contains(first)
+        case .cacheLeaf, .browserAutomation:
+            guard p.count == 3, p.starts(with: ["Library", "Caches"]) else { return false }
+            let key = CleanBoundary.key(p[2])
+            guard Self.validID(p[2]), !key.hasPrefix("."), !key.hasPrefix("com.apple"),
+                  !key.hasPrefix("app.macpulse"), !["homebrew", "pip", "uv", "yarn", "pnpm"].contains(key)
+            else { return false }
+            let automation = key.hasPrefix("ms-playwright") || key == "camoufox"
+            return self == .browserAutomation ? automation : !automation
+        case .derivedData:
+            return p.count == 5 && p.starts(with: ["Library", "Developer", "Xcode", "DerivedData"]) &&
+                Self.validID(p[4]) && !p[4].hasPrefix(".")
         case .sparkle:
             return p.count == 6 && p.starts(with: ["Library", "Caches"]) && Self.thirdPartyID(p[2]) &&
                 p[3...4].elementsEqual(["org.sparkle-project.Sparkle", "PersistentDownloads"])
@@ -214,10 +234,16 @@ struct CleanPolicy: Sendable {
             guard info.uid == getuid(), info.mode & 0o022 == 0 || info.isLink else { throw CleanFailure.notOwned }
             guard !info.isImmutable, !info.isDataless else { throw CleanFailure.forbidden }
             if info.isLink {
-                guard isHub, relative.count >= 3, relative[0] == "snapshots" else { throw CleanFailure.forbidden }
+                guard !relative.isEmpty else { throw CleanFailure.forbidden }
                 let target = try parent.link(name)
-                let blob = try CleanHubCache.blobName(target, from: relative)
-                hub.links[relative[1], default: [:]][relative.dropFirst(2).joined(separator: "/")] = blob
+                if isHub {
+                    guard relative.count >= 3, relative[0] == "snapshots" else { throw CleanFailure.forbidden }
+                    let blob = try CleanHubCache.blobName(target, from: relative)
+                    hub.links[relative[1], default: [:]][relative.dropFirst(2).joined(separator: "/")] = blob
+                } else {
+                    guard [.cacheLeaf, .browserAutomation, .derivedData, .largeFile].contains(rule)
+                    else { throw CleanFailure.forbidden }
+                }
                 digest.update(data: Data(target.utf8))
             } else if !info.isFile && !info.isDirectory {
                 throw CleanFailure.forbidden
@@ -299,13 +325,15 @@ struct CleanPolicy: Sendable {
             let stem = name.hasSuffix(".body") ? String(name.dropLast(5)) : name
             allowed = info.isDirectory && CleanRuleID.hex(name, length: 1) ||
                 info.isFile && (CleanRuleID.hex(stem, length: 56) || name == "origin.json" || name.hasSuffix(".whl"))
-        case .appCache, .appData, .appContainer:
+        case .cacheLeaf, .browserAutomation, .appCache, .appData, .appContainer:
             // A matching bundle identifier proves the owner, not the nature
             // of a nested backup, model store, project, or document.
             let sensitiveExtensions: Set<String> = ["pdf", "doc", "docx", "xlsx", "pages", "numbers", "key",
                                                     "gguf", "safetensors", "photoslibrary", "xcodeproj", "xcworkspace"]
             allowed = !sensitiveExtensions.contains((lower as NSString).pathExtension) &&
                 !["documents", "desktop", "downloads", "projects", "models", "venv", "mail", "photos"].contains(lower)
+        case .derivedData:
+            allowed = !["archives", "keychains"].contains(lower) && !lower.hasSuffix(".xcarchive")
         case .xcodeBuild:
             allowed = !["sourcepackages", "checkouts", "archives", "keychains"].contains(lower) &&
                 !lower.hasSuffix(".xcarchive") && !lower.hasSuffix(".mobileprovision")

@@ -48,7 +48,7 @@ struct CleanStore: Sendable {
 public enum CleanActionKind: String, Codable, Sendable {
     case scanRequested, scanFinished, scanCancelled, scanFailed
     case consent, restoreRequested, launchControl, handoff, maintenance
-    case intent, staged, trashed, recovered, restored, refused, pending
+    case intent, staged, trashed, recovered, restored, refused, pending, purged
     case advancedIntent, advancedSucceeded, advancedFailed, advancedPending
 }
 

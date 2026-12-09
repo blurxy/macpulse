@@ -73,7 +73,7 @@ public struct CleanSummary: Codable, Equatable, Sendable {
         allocatedCandidateBytesUpperBound = snapshot.candidateBytes
         categories = CleanCategory.allCases.map { category in
             let map = snapshot.map.filter { $0.category == category }
-            let rows = snapshot.candidates.filter { $0.category == category }
+            let rows = (snapshot.candidates + snapshot.largeFiles).filter { $0.category == category }
             return .init(category: category, mappedBytes: map.isEmpty ? nil : map.reduce(0) {
                 CleanSize.add($0, $1.size.allocated)
             }, allocatedCandidateBytesUpperBound: snapshot.candidateBytes(in: category),

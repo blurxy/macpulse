@@ -6,13 +6,15 @@ import SwiftUI
 @MainActor
 final class CleanSession: ObservableObject {
     enum Phase: String, CaseIterable { case idle, scanning, results, review, cleaning, done, error }
-    enum Page: Equatable { case overview, map, uninstall, login, maintenance, activity, advanced }
+    enum Page: Equatable { case overview, map, largeFiles, uninstall, login, maintenance, activity, advanced }
     enum Confirmation: Identifiable {
-        case trash, restore(CleanActivity), batchRestore(UUID), service(LaunchItemRecord), maintenance(MaintenanceAction)
+        case trash, emptyTrash, native, restore(CleanActivity), batchRestore(UUID), service(LaunchItemRecord), maintenance(MaintenanceAction)
 
         var id: String {
             switch self {
             case .trash: return "trash"
+            case .emptyTrash: return "empty-trash"
+            case .native: return "native-cleanup"
             case .restore(let item): return "restore-" + item.id.uuidString
             case .batchRestore(let id): return "batch-" + id.uuidString
             case .service(let item): return item.label
@@ -23,6 +25,8 @@ final class CleanSession: ObservableObject {
         var title: String {
             switch self {
             case .trash: return "Move selected items to Trash?"
+            case .emptyTrash: return "Permanently empty Trash?"
+            case .native: return "Run the selected cleanup commands?"
             case .restore, .batchRestore: return "Restore to the original location?"
             case .service(let item): return item.disabled == true ? "Enable this background service?" : "Disable this background service?"
             case .maintenance(let action): return action.title + "?"
@@ -32,6 +36,8 @@ final class CleanSession: ObservableObject {
         var actionTitle: String {
             switch self {
             case .trash: return "Move to Trash"
+            case .emptyTrash: return "Empty Trash"
+            case .native: return "Run cleanup"
             case .restore, .batchRestore: return "Restore"
             case .service(let item): return item.disabled == true ? "Enable" : "Disable"
             case .maintenance: return "Continue"
@@ -39,6 +45,9 @@ final class CleanSession: ObservableObject {
         }
     }
 
+    @Published var showsDiskAccess = false
+    @Published var fullDiskAccess = false
+    @Published var runningAction: String?
     @Published var panelActive = false
     @Published var phase: Phase = .idle
     @Published var page: Page = .overview
@@ -73,6 +82,7 @@ final class CleanSession: ObservableObject {
     private let directory: URL
     private var work: Task<Void, Never>?
     private var detail: Task<Void, Never>?
+    private var promptedForDiskAccess = false
 
     init(directory: URL, isolated: Bool) {
         self.directory = directory
@@ -92,7 +102,28 @@ final class CleanSession: ObservableObject {
     var writesEnabled: Bool { CleanRelease.liveActionsQualified && !isolated }
     var canMoveSelection: Bool { writesEnabled && !stale && !selection.isEmpty }
     var selectedRows: [CleanCandidate] {
-        (uninstall?.matched ?? snapshot?.candidates ?? []).filter { selection.contains($0.id) }
+        let rows = page == .largeFiles ? snapshot?.largeFiles : uninstall?.matched ?? snapshot?.candidates
+        return (rows ?? []).filter { selection.contains($0.id) }
+    }
+
+    var usesNativeCleanup: Bool { selectedRows.first?.native != nil }
+
+    func openDiskAccessSettings() {
+        promptedForDiskAccess = true
+        showsDiskAccess = false
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func dismissDiskAccess() {
+        promptedForDiskAccess = true
+        showsDiskAccess = false
+    }
+
+    private func updateDiskAccess(_ granted: Bool) {
+        fullDiskAccess = granted
+        showsDiskAccess = !granted && !promptedForDiskAccess && !isolated
     }
 
     var selectionBytes: Int64 {
@@ -103,6 +134,9 @@ final class CleanSession: ObservableObject {
         if disk == nil { disk = DiskSpace.read() }
         if let snapshot, Date.now.timeIntervalSince(snapshot.scannedAt) > 300 { stale = true }
         panelActive = true
+        let granted = CleanDiskAccess.canListTrash()
+        if snapshot != nil, granted != fullDiskAccess { stale = true }
+        updateDiskAccess(granted)
     }
 
     func scan(continuing: Bool = false) {
@@ -136,6 +170,7 @@ final class CleanSession: ObservableObject {
                     try records.log(.scanFinished, operation: request, detail: result.coverage.partial ? "Partial coverage" : "Scan complete")
                 }.value
                 snapshot = result
+                updateDiskAccess(result.fullDiskAccess)
                 disk = result.volume.disk
                 stale = false
                 phase = .results
@@ -166,14 +201,21 @@ final class CleanSession: ObservableObject {
 
     func toggle(_ row: CleanCandidate) {
         guard row.qualifiesForLiveMove, writesEnabled, !stale else { return }
+        if let first = selectedRows.first, (first.native != nil) != (row.native != nil) {
+            selection.removeAll()
+            message = "Trash and permanent cleanup are confirmed separately."
+        } else {
+            message = nil
+        }
         if !selection.insert(row.id).inserted { selection.remove(row.id) }
     }
 
     func browse(_ requested: Page) {
         page = requested
         detail?.cancel()
-        if requested == .advanced {
+        if requested == .advanced || requested == .largeFiles {
             loadingDetail = false
+            selection.removeAll()
             return
         }
         loadingDetail = true
@@ -235,7 +277,11 @@ final class CleanSession: ObservableObject {
         switch item {
         case .trash:
             let paths = selectedRows.flatMap(\.originalPaths).map(displayPath)
-            return paths.joined(separator: "\n") + "\n\nTrash continues using space until it is emptied in Finder."
+            return paths.joined(separator: "\n") + "\n\nTrash continues using space until you empty it."
+        case .emptyTrash:
+            return "Permanently deletes all items currently in your home Trash, including items moved there outside MacPulse. You cannot restore these items afterward."
+        case .native:
+            return selectedRows.map { $0.title + "\n" + $0.effect }.joined(separator: "\n\n")
         case .restore(let item): return "Restore \(item.name) if its original location is still available."
         case .batchRestore: return "Restore this batch where original locations remain available."
         case .service(let item): return item.label + "\nBackground updates or sync may be interrupted."
@@ -248,6 +294,8 @@ final class CleanSession: ObservableObject {
         confirmation = nil
         switch item {
         case .trash: move()
+        case .emptyTrash: performPermanent(emptyTrash: true)
+        case .native: performPermanent(emptyTrash: false)
         case .restore(let record): restore(item: record.id)
         case .batchRestore(let transaction): restore(transaction: transaction)
         case .service(let service):
@@ -278,6 +326,39 @@ final class CleanSession: ObservableObject {
         }
     }
 
+    private func performPermanent(emptyTrash: Bool) {
+        guard writesEnabled, work == nil, !stale, let snapshot else { return }
+        let selected = selection
+        let confirmedAt = Date.now
+        let executor = executor
+        let label = emptyTrash ? "Emptying Trash" : "Running cleanup"
+        runningAction = label
+        page = .overview
+        phase = .cleaning
+        operationProgress = nil
+        work = Task { [weak self] in
+            guard let self else { return }
+            defer { work = nil; runningAction = nil }
+            do {
+                if emptyTrash {
+                    let count = try await executor.emptyTrash(confirmedAt: confirmedAt)
+                    message = "Permanently removed \(count) items from Trash."
+                } else {
+                    message = try await executor.runNative(snapshot, selected: selected, confirmedAt: confirmedAt).joined(separator: "\n")
+                }
+                self.snapshot = snapshot.removing(selected, disk: DiskSpace.read())
+                phase = .results
+            } catch {
+                message = error.localizedDescription
+                phase = .error
+            }
+            stale = true
+            selection.removeAll()
+            disk = DiskSpace.read()
+            diskDidChange?()
+        }
+    }
+
     private func move() {
         guard writesEnabled, work == nil, !stale else { return }
         let reviewed = uninstall.map {
@@ -289,6 +370,7 @@ final class CleanSession: ObservableObject {
         }
         page = .overview
         phase = .cleaning
+        operationProgress = nil
         let executor = executor
         let directory = directory
         work = Task { [weak self] in

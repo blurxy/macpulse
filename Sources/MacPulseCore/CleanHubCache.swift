@@ -23,6 +23,117 @@ enum CleanHubCache {
         return name
     }
 
+    struct Accounting {
+        var allocation = CleanSize()
+        var shared = [CleanInode: CleanSize]()
+        var exclusiveShared: Int64 = 0
+        var validReferences = true
+        var sharedBytes: Int64 { shared.values.reduce(0) { CleanSize.add($0, $1.allocated) } }
+    }
+
+    static func accounting(for location: CleanLocation, device: Int32, deadline: TimeInterval) throws -> Accounting {
+        let hub = try CleanDirectory.open(location.url.deletingLastPathComponent())
+        let repo = try hub.directory(location.name)
+        let snapshots = try repo.directory("snapshots")
+        let blobs = try repo.directory("blobs")
+        let shared = try? hub.directory("blobs")
+        let marker = try? shared?.smallFile(".huggingface-shared-blobs", limit: 16)
+        let supportedSharedStore = marker.map { String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "1" } == true
+        var names = Set<String>()
+        var revisions = Set<String>()
+        var references = Set<String>()
+        var localInodes = Set<CleanInode>()
+        var manifests = [CleanInode: Set<String>]()
+        var visited = 0
+        var result = Accounting()
+
+        func walk(_ directory: CleanDirectory, path: [String], onEntry: (CleanDirectory, String, [String], CleanPathIdentity) throws -> Void) throws {
+            guard path.count <= 32, try directory.identity().inode.device == device else { throw CleanFailure.incomplete }
+            let entries = try directory.entries()
+            while let name = try entries.next() {
+                try Task.checkCancellation()
+                visited += 1
+                guard visited < 60_000, ProcessInfo.processInfo.systemUptime < deadline else { throw CleanFailure.incomplete }
+                let identity = try directory.identity(name)
+                guard identity.inode.device == device, !identity.isDataless else { throw CleanFailure.forbidden }
+                try onEntry(directory, name, path, identity)
+                if identity.isDirectory {
+                    try walk(directory.directory(name), path: path + [name], onEntry: onEntry)
+                }
+            }
+        }
+
+        if let refs = try? repo.directory("refs") {
+            try walk(refs, path: []) { dir, name, _, info in
+                guard info.isFile else { return }
+                let value = String(decoding: try dir.smallFile(name, limit: 64), as: UTF8.self)
+                references.insert(value.trimmingCharacters(in: .newlines))
+            }
+        }
+        try walk(snapshots, path: []) { dir, name, parents, info in
+            if parents.isEmpty, info.isDirectory { revisions.insert(name) }
+            if info.isLink, !parents.isEmpty {
+                if let blob = try? blobName(dir.link(name), from: ["snapshots"] + parents + [name]) { names.insert(blob) }
+                else { result.validReferences = false }
+            } else if info.isFile, localInodes.insert(info.inode).inserted {
+                result.allocation.add(info.size)
+            }
+        }
+        if !references.isSubset(of: revisions) { result.validReferences = false }
+
+        for name in names {
+            guard let info = try? blobs.identity(name) else { result.validReferences = false; continue }
+            if info.isFile, info.inode.device == device, !info.isDataless {
+                if localInodes.insert(info.inode).inserted { result.allocation.add(info.size) }
+                continue
+            }
+            guard info.isLink, supportedSharedStore, let shared,
+                  let target = try? blobs.link(name), target.hasPrefix("../../blobs/"),
+                  let sharedPath = sharedTarget(String(target.dropFirst("../../blobs/".count))),
+                  let folder = try? shared.directory(sharedPath.prefix),
+                  let weight = try? folder.identity(sharedPath.hash),
+                  weight.isFile, !weight.isDataless, weight.inode.device == device
+            else { result.validReferences = false; continue }
+            result.shared[weight.inode] = weight.size
+            guard let manifest = try? folder.smallFile(sharedPath.hash + ".refs", limit: 256_000),
+                  let refs = manifestReferences(manifest, hub: hub, target: target),
+                  refs.contains(location.name + "/blobs/" + name) else { result.validReferences = false; continue }
+            manifests[weight.inode] = refs
+        }
+        for (inode, bytes) in result.shared {
+            if let refs = manifests[inode], refs.allSatisfy({ $0.hasPrefix(location.name + "/") }) {
+                result.exclusiveShared = CleanSize.add(result.exclusiveShared, bytes.exclusive)
+            }
+        }
+        return result
+    }
+
+    private static func sharedTarget(_ path: String) -> (prefix: String, hash: String)? {
+        let parts = path.components(separatedBy: "/")
+        guard parts.count == 2, CleanRuleID.hex(parts[1], length: 64),
+              parts[0] == String(parts[1].prefix(2)) else { return nil }
+        return (parts[0], parts[1])
+    }
+
+    private static func manifestReferences(_ data: Data, hub: CleanDirectory, target: String) -> Set<String>? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        var active = Set<String>()
+        let lines = text.split(separator: "\n")
+        guard lines.count <= 2048 else { return nil }
+        for line in lines {
+            let parts = line.components(separatedBy: "/")
+            guard parts.count == 3, CleanRuleID.hubName(parts[0]), parts[1] == "blobs",
+                  CleanPolicy.validHubHash(parts[2]) else { return nil }
+            do {
+                let blobs = try hub.directory(parts[0]).directory("blobs")
+                guard try blobs.link(parts[2]) == target else { return nil }
+                active.insert(String(line))
+            } catch CleanFailure.io(ENOENT) { continue }
+            catch { return nil }
+        }
+        return active
+    }
+
     /// Layout validation runs inside the descriptor-based tree walk, including
     /// on the staged and trashed object. It does not read model contents.
     struct Layout {

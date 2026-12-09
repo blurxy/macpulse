@@ -114,15 +114,18 @@ public struct CleanCandidate: Identifiable, Sendable {
     public let url: URL
     public let size: CleanSize
     public let modified: Date?
+    public let lastOpened: Date?
+    public let native: CleanNativeAction?
+    public let sharedBytes: Int64
     public let risk: CleanRisk
     public let evidence: String
     public let effect: String
     public let handoff: CleanHandoff?
     let objects: [CleanReviewedObject]
 
-    public var selectable: Bool { risk != .keep && !objects.isEmpty }
+    public var selectable: Bool { risk != .keep && (!objects.isEmpty || native != nil) }
     public var qualifiesForLiveMove: Bool {
-        selectable && objects.allSatisfy { CleanRelease.qualifiedTrashRules.contains($0.rule) }
+        selectable && (native != nil || !objects.isEmpty && objects.allSatisfy { CleanRelease.qualifiedTrashRules.contains($0.rule) })
     }
 
     public var originalPaths: [URL] { objects.isEmpty ? [url] : objects.map(\.location.url) }
@@ -134,7 +137,8 @@ public struct CleanCandidate: Identifiable, Sendable {
     }
 
     init(id: UUID = UUID(), category: CleanCategory, title: String, owner: String, url: URL, size: CleanSize,
-         modified: Date? = nil, risk: CleanRisk, evidence: String, effect: String, handoff: CleanHandoff? = nil,
+         modified: Date? = nil, lastOpened: Date? = nil, sharedBytes: Int64 = 0,
+         native: CleanNativeAction? = nil, risk: CleanRisk, evidence: String, effect: String, handoff: CleanHandoff? = nil,
          objects: [CleanReviewedObject] = []) {
         self.id = id
         self.category = category
@@ -143,6 +147,9 @@ public struct CleanCandidate: Identifiable, Sendable {
         self.url = url
         self.size = size
         self.modified = modified
+        self.lastOpened = lastOpened
+        self.sharedBytes = sharedBytes
+        self.native = native
         self.risk = risk
         self.evidence = evidence
         self.effect = effect
@@ -208,14 +215,25 @@ public struct ScanSnapshot: Identifiable, Sendable {
     public let issues: [CleanScanIssue]
     public let canContinue: Bool
     public let slotKinds: Set<SlotKind>?
+    public let largeFiles: [CleanCandidate]
+    public let fullDiskAccess: Bool
+    public let trashBytes: Int64?
+
+    public var reclaimableByRule: [String: Int64] {
+        (candidates + largeFiles).filter(\.qualifiesForLiveMove).reduce(into: [:]) { totals, row in
+            guard let rule = row.native?.ruleLabel ?? row.objects.first?.rule.rawValue else { return }
+            totals[rule] = CleanSize.add(totals[rule, default: 0], row.size.exclusive)
+        }
+    }
 
     public var candidateBytes: Int64 {
-        candidates.lazy.filter(\.selectable).reduce(0) { CleanSize.add($0, $1.size.exclusive) }
+        reclaimableByRule.values.reduce(0, CleanSize.add)
     }
 
     public init(id: UUID = UUID(), scannedAt: Date = .now, coverage: CleanCoverage,
                 volume: VolumeAccounting, map: [CleanMapRow] = [], candidates: [CleanCandidate] = [],
-                issues: [CleanScanIssue] = [], canContinue: Bool = false, slotKinds: Set<SlotKind>? = nil) {
+                issues: [CleanScanIssue] = [], canContinue: Bool = false, slotKinds: Set<SlotKind>? = nil,
+                largeFiles: [CleanCandidate] = [], fullDiskAccess: Bool = false, trashBytes: Int64? = nil) {
         self.id = id
         self.scannedAt = scannedAt
         self.coverage = coverage
@@ -225,10 +243,13 @@ public struct ScanSnapshot: Identifiable, Sendable {
         self.issues = issues
         self.canContinue = canContinue
         self.slotKinds = slotKinds
+        self.largeFiles = largeFiles
+        self.fullDiskAccess = fullDiskAccess
+        self.trashBytes = trashBytes
     }
 
     public func candidateBytes(in category: CleanCategory) -> Int64 {
-        candidates.lazy.filter { $0.category == category && $0.selectable }
+        (candidates + largeFiles).lazy.filter { $0.category == category && $0.qualifiesForLiveMove }
             .reduce(0) { CleanSize.add($0, $1.size.exclusive) }
     }
 
@@ -236,7 +257,8 @@ public struct ScanSnapshot: Identifiable, Sendable {
         var current = volume
         current.disk = disk ?? current.disk
         return .init(scannedAt: scannedAt, coverage: coverage, volume: current, map: map,
-                     candidates: candidates.filter { !ids.contains($0.id) }, issues: issues, slotKinds: slotKinds)
+                     candidates: candidates.filter { !ids.contains($0.id) }, issues: issues, slotKinds: slotKinds,
+                     largeFiles: largeFiles.filter { !ids.contains($0.id) }, fullDiskAccess: fullDiskAccess)
     }
 }
 

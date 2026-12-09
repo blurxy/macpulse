@@ -4,6 +4,7 @@ import Foundation
 struct CleanRunState: Sendable {
     let executables: [String]?
     let slots: Set<SlotKind>?
+    var arguments: [String]? = nil
 
     func idle(_ names: [String], slot: SlotKind? = nil) -> Bool {
         guard let executables, let slots, slot.map({ !slots.contains($0) }) ?? true else { return false }
@@ -11,6 +12,15 @@ struct CleanRunState: Sendable {
             let last = (executable as NSString).lastPathComponent.lowercased()
             return names.contains { last == $0 || last.hasPrefix($0 + " ") || last.hasPrefix($0 + "-") ||
                 executable.lowercased().contains("/" + $0 + ".app/") }
+        }
+    }
+
+    func noCommand(named names: [String]) -> Bool {
+        guard let arguments else { return false }
+        return !arguments.contains { line in
+            line.split(whereSeparator: { $0.isWhitespace || $0 == "/" }).prefix(5).contains { argument in
+                names.contains { argument == $0 || argument.hasPrefix($0 + "-") || argument.hasPrefix($0 + ".") }
+            }
         }
     }
 
@@ -31,6 +41,27 @@ struct CleanCatalog: Sendable {
     let environment: [String: String]
 
     var home: URL { policy.home }
+    var openPaths: Set<String>? = nil
+
+    func openFiles() -> Set<String>? {
+        let result = commands("/usr/sbin/lsof", ["-nP", "-a", "-u", String(getuid()), "-Fn"], home: home,
+                              timeout: 2.5, limit: 6_000_000)
+        guard result.succeeded else { return nil }
+        return Set(result.text.split(separator: "\n").compactMap { line in
+            guard line.hasPrefix("n/") else { return nil }
+            return CleanBoundary.key(String(line.dropFirst()))
+        })
+    }
+
+    func appearsClosed(_ location: CleanLocation) -> Bool {
+        guard let openPaths else { return false }
+        let path = CleanBoundary.key(location.url.path)
+        let volumePath = "/system/volumes/data" + path
+        return !openPaths.contains { pathInUse in
+            pathInUse == path || pathInUse.hasPrefix(path + "/") ||
+                pathInUse == volumePath || pathInUse.hasPrefix(volumePath + "/")
+        }
+    }
 
     func context() -> CleanRunState {
         let result = commands("/bin/ps", ["-axww", "-o", "uid=,comm="], home: home, timeout: 0.8)
@@ -39,28 +70,49 @@ struct CleanCatalog: Sendable {
             guard pieces.count == 2, UInt32(pieces[0]) == getuid() else { return nil }
             return String(pieces[1])
         } : nil
-        let holds = (try? SlotStore(directory: directory).status()).map { Set($0.map(\.kind)) }
-        return .init(executables: processes?.isEmpty == true ? nil : processes, slots: holds)
+        let slotDirectory = home.path == FileManager.default.homeDirectoryForCurrentUser.path ? MacPulseData.directory : directory
+        let holds = (try? SlotStore(directory: slotDirectory).status()).map { Set($0.map(\.kind)) }
+        let arguments = commands("/bin/ps", ["-xww", "-o", "args="], home: home, timeout: 0.8)
+        return .init(executables: processes?.isEmpty == true ? nil : processes, slots: holds,
+                     arguments: arguments.succeeded ? arguments.text.lowercased().components(separatedBy: .newlines) : nil)
     }
 
     func review(map: [CleanMapRow], context: CleanRunState,
-                deadline: TimeInterval) -> (rows: [CleanCandidate], incomplete: Bool) {
+                deadline: TimeInterval, simulatorSizes: [CleanStorageReview.Item] = []) -> (rows: [CleanCandidate], incomplete: Bool) {
         var review: [CleanCandidate] = []
         for row in map {
             if Task.isCancelled { break }
             if ProcessInfo.processInfo.systemUptime >= deadline { return (review, true) }
-            guard row.url.path.hasPrefix(home.path + "/"), !row.partial else {
+            guard row.url.path.hasPrefix(home.path + "/") else {
                 review.append(report(row, owner: row.title, reason: "Only the visible allocation could be measured."))
                 continue
             }
             let root = CleanLocation(root: home, row.url.path.dropFirst(home.path.count).split(separator: "/").map(String.init))
+            if let native = CleanNativeCleanup(catalog: self).package(root, map: row, state: context) {
+                review.append(native)
+                continue
+            }
             switch root.components.joined(separator: "/") {
             case ".ollama/models", ".cache/huggingface/hub", ".lmstudio/models":
                 review += ModelCacheReview(catalog: self).rows(root: root, map: row, state: context, deadline: deadline)
-            case "Library/Caches", "Library/Logs":
-                review += systemRows(root: root, state: context, deadline: deadline)
+            case ".cache/huggingface/hub/blobs": break
+            case "Library/Caches":
+                let leaves = cacheRows(root: root, state: context, deadline: deadline)
+                review += leaves
+                if !row.partial {
+                    review += systemRows(root: root, state: context, deadline: deadline).filter { child in
+                        !leaves.contains { CleanBoundary.contains(child.url, inside: $0.url) }
+                    }
+                }
+            case "Library/Logs":
+                if !row.partial { review += systemRows(root: root, state: context, deadline: deadline) }
+            case "Library/Developer/Xcode/DerivedData":
+                review += derivedRows(root: root, map: row, state: context, deadline: deadline)
+            case "Library/Developer/CoreSimulator/Devices":
+                review += CleanNativeCleanup(catalog: self).simulators(root, map: row, sizes: simulatorSizes, state: context)
             default:
-                review += CleanDeveloperAdapters(catalog: self).rows(root: root, map: row, state: context, deadline: deadline)
+                if !row.partial { review += CleanDeveloperAdapters(catalog: self).rows(root: root, map: row, state: context, deadline: deadline) }
+                else { review.append(report(row, owner: row.title, reason: "Only the visible allocation could be measured.")) }
             }
         }
         return (review, ProcessInfo.processInfo.systemUptime >= deadline)
@@ -153,7 +205,7 @@ struct CleanCatalog: Sendable {
     enum FileActivity { case idle, open, unavailable }
 
     func fileActivity(_ location: CleanLocation, until deadline: TimeInterval) -> FileActivity {
-        let budget = min(1.5, deadline - ProcessInfo.processInfo.systemUptime)
+        let budget = min(5, deadline - ProcessInfo.processInfo.systemUptime)
         guard budget > 0, let info = identity(location), info.isFile || info.isDirectory else { return .unavailable }
         let args = info.isDirectory ? ["-Fn", "+D", location.url.path] : ["-Fn", "--", location.url.path]
         let result = commands("/usr/sbin/lsof", args, home: home, timeout: budget, limit: 262_144)
@@ -171,6 +223,8 @@ struct CleanCatalog: Sendable {
         try policy.revalidate(object)
         let state = context()
         switch object.rule {
+        case .cacheLeaf, .browserAutomation, .derivedData, .largeFile:
+            try recheckV2(object, state: state)
         case .ollamaManifest, .ollamaBlob, .huggingFace, .lmStudio:
             // Availability and provenance are checked together at the group boundary.
             try ModelCacheReview(catalog: self).recheck(object, state: state)
@@ -208,9 +262,19 @@ private struct ModelCacheReview {
         for location in locations where ProcessInfo.processInfo.systemUptime < deadline {
             let shape = huggingFace ? try? catalog.policy.inspect(location, rule: .huggingFace, owner: owner,
                     deadline: min(deadline, ProcessInfo.processInfo.systemUptime + 0.25)) : nil
+            let accounting = huggingFace ? try? CleanHubCache.accounting(for: location, device: catalog.policy.device,
+                                  deadline: min(deadline, ProcessInfo.processInfo.systemUptime + 0.5)) : nil
             let reason: String
             if !state.free(of: .gpuModel) { reason = "A GPU workload is active or its state is unavailable." }
-            else if huggingFace && shape == nil { reason = "This cache has shared, modified, partial or unverified contents." }
+            else if let accounting, accounting.sharedBytes > 0 {
+                reason = "This repo references shared blobs. Whole-repo Trash leaves those blobs available to other models."
+                if let row = CleanNativeCleanup(catalog: catalog).hubRow(location, accounting: accounting,
+                                                                       state: state, deadline: deadline) {
+                    rows.append(row)
+                    continue
+                }
+            }
+            else if huggingFace && shape == nil { reason = "This cache has modified, partial or unverified contents." }
             else if !huggingFace && !state.idle(Self.studioProcesses, slot: .gpuModel) {
                 reason = "LM Studio or its model server may be active."
             } else {
@@ -233,9 +297,16 @@ private struct ModelCacheReview {
                     }
                 }
             }
+            var shownSize = shape?.stamp.size ?? accounting?.allocation ?? catalog.identity(location)?.size ?? .init()
+            if let accounting {
+                for blob in accounting.shared.values {
+                    shownSize.allocated = CleanSize.add(shownSize.allocated, blob.allocated)
+                    shownSize.logical = CleanSize.add(shownSize.logical, blob.logical)
+                }
+            }
             rows.append(.init(category: .aiModels, title: location.name, owner: owner, url: location.url,
-                              size: shape?.stamp.size ?? catalog.identity(location)?.size ?? .init(),
-                              modified: catalog.identity(location)?.modified,
+                              size: shownSize, modified: catalog.identity(location)?.modified,
+                              sharedBytes: accounting?.sharedBytes ?? 0,
                               risk: .keep, evidence: reason, effect: "Kept in place.",
                               handoff: huggingFace ? .huggingFace : .lmStudio))
         }

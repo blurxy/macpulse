@@ -5,6 +5,10 @@ import XCTest
 
 final class CleanPolicyTests: XCTestCase {
     private let paths: [CleanRuleID: String] = [
+        .cacheLeaf: "Library/Caches/com.example.cacheleaf",
+        .browserAutomation: "Library/Caches/ms-playwright-test",
+        .derivedData: "Library/Developer/Xcode/DerivedData/Fixture",
+        .largeFile: "Movies/Test.mov",
         .sparkle: "Library/Caches/com.example.app/org.sparkle-project.Sparkle/PersistentDownloads/older",
         .appLog: "Library/Logs/com.example.app/output.log.1",
         .ollamaManifest: ".ollama/models/manifests/registry.ollama.ai/library/example/latest",

@@ -57,6 +57,10 @@ private final class CleanScanPass {
     private var cursors: [CleanMapCursor] = []
     private var lastProgress: TimeInterval = -.infinity
     private var hardlinks = Set<CleanInode>()
+    private var homeReview: CleanStorageReview?
+    private var dataReview: CleanStorageReview?
+    private var simulatorReview: CleanStorageReview?
+    private let fullDiskAccess: Bool
 
     init(home: URL, directory: URL, commands: CleanCommandRunner, environment: [String: String]) throws {
         self.home = home
@@ -66,13 +70,22 @@ private final class CleanScanPass {
         roots = Self.catalog(home: home, environment: environment)
         remainingRoots = roots[...]
         volume = DiskSpace.cleanAccounting(at: home, commands: commands)
+        fullDiskAccess = home.path == FileManager.default.homeDirectoryForCurrentUser.path && CleanDiskAccess.canListTrash(home: home)
+        let trashPath = home.appendingPathComponent(".Trash").path
+        homeReview = try? .init(root: home, device: device, omitted: fullDiskAccess ? [] : [trashPath], collectLarge: true)
+        simulatorReview = try? .init(root: home.appendingPathComponent("Library/Developer/CoreSimulator/Devices"), device: device)
+        if fullDiskAccess, volume.mountPoint == "/System/Volumes/Data" {
+            let data = URL(fileURLWithPath: "/System/Volumes/Data")
+            dataReview = try? .init(root: data, device: device,
+                                    omitted: [data.path + home.path])
+        }
     }
 
     func advance(to deadline: TimeInterval, progress: CleanScanner.Progress) throws -> ScanSnapshot {
         // Reserve a slice of the pass for reviewing the roots already measured,
         // including when the rest of the map will need another pass.
         let remainingTime = max(0, deadline - ProcessInfo.processInfo.systemUptime)
-        let walkDeadline = deadline - min(4, remainingTime / 4)
+        let walkDeadline = deadline - min(15, remainingTime / 2)
         while ProcessInfo.processInfo.systemUptime < walkDeadline {
             try Task.checkCancellation()
             if let root = remainingRoots.popFirst() {
@@ -81,7 +94,10 @@ private final class CleanScanPass {
                 catch { record(error, root: root, at: root.location.url, block: true) }
             }
             guard !cursors.isEmpty else {
-                if remainingRoots.isEmpty { break }
+                if remainingRoots.isEmpty {
+                    try advanceWide(until: walkDeadline)
+                    if [homeReview, dataReview, simulatorReview].compactMap({ $0 }).allSatisfy(\.done) { break }
+                }
                 continue
             }
             let cursor = cursors.removeFirst()
@@ -105,6 +121,7 @@ private final class CleanScanPass {
                 progress(.init(category: cursor.root.category, entries: coverage.entriesVisited,
                                latestIssue: latest < issues.count ? issues.last : nil))
             }
+            try advanceWide(until: walkDeadline, limit: 128)
             if done {
                 map.append(cursor.row)
                 coverage.rootsScanned += 1
@@ -113,21 +130,53 @@ private final class CleanScanPass {
         try Task.checkCancellation()
         var observed = coverage
         var shownMap = map
-        let isPartial = !remainingRoots.isEmpty || !cursors.isEmpty
+        let wide = [homeReview, dataReview, simulatorReview].compactMap { $0 }
+        let isPartial = !remainingRoots.isEmpty || !cursors.isEmpty || wide.contains { !$0.done }
+        if wide.contains(where: \.incomplete) { observed.reasons.insert(.inaccessible) }
+        if fullDiskAccess && dataReview == nil { observed.reasons.insert(.metadataUnavailable) }
         if isPartial {
             observed.reasons.insert(.timeBudget)
             shownMap.append(contentsOf: cursors.map(\.row))
         }
+        let trash = homeReview?.children.first { $0.url.path == home.appendingPathComponent(".Trash").path }
+        let broad = (homeReview?.children ?? []) + (dataReview?.children ?? [])
         var displayedVolume = volume
-        displayedVolume.mappedBytes = shownMap.reduce(0) { CleanSize.add($0, $1.size.allocated) }
+        let knownBytes = shownMap.reduce(0) { CleanSize.add($0, $1.size.allocated) }
+        if fullDiskAccess {
+            displayedVolume.mappedBytes = broad.reduce(0) { CleanSize.add($0, $1.size.allocated) }
+            let detailed = Set(shownMap.map(\.url))
+            shownMap += broad.filter { !detailed.contains($0.url) && ($0.size.allocated > 0 || !$0.complete) }.map { item in
+                .init(url: item.url, title: item.url == trash?.url ? "Trash" : Self.display(item.url, home: home),
+                      category: .systemData, size: item.size, entries: 0, partial: !item.complete)
+            }
+        } else {
+            displayedVolume.mappedBytes = knownBytes
+        }
+        var reviewCatalog = catalog
+        reviewCatalog.openPaths = catalog.openFiles()
         let context = catalog.context()
-        // Only completed roots can contribute candidates. Candidate evaluation
-        // also has a deadline and never relies on an unfinished directory walk.
-        let reviewed = catalog.review(map: map, context: context, deadline: deadline)
+        let large = homeReview?.review(catalog: reviewCatalog, deadline: min(deadline, ProcessInfo.processInfo.systemUptime + 3)) ?? []
+        let priority = ["Library/Caches", "Library/Developer/CoreSimulator/Devices", ".cache/huggingface/hub"]
+        let eligibleMap = (map + cursors.map(\.row)).sorted { left, right in
+            let a = priority.firstIndex { left.url.path == home.appendingPathComponent($0).path } ?? priority.count
+            let b = priority.firstIndex { right.url.path == home.appendingPathComponent($0).path } ?? priority.count
+            return a < b
+        }
+        let reviewed = reviewCatalog.review(map: eligibleMap, context: context, deadline: deadline,
+                                            simulatorSizes: simulatorReview?.children ?? [])
         if reviewed.incomplete { observed.reasons.insert(.timeBudget) }
         return .init(coverage: observed, volume: displayedVolume, map: shownMap,
                      candidates: reviewed.rows, issues: issues, canContinue: isPartial || reviewed.incomplete,
-                     slotKinds: context.slots)
+                     slotKinds: context.slots, largeFiles: large, fullDiskAccess: fullDiskAccess,
+                     trashBytes: fullDiskAccess && trash?.complete == true ? trash?.size.allocated : nil)
+    }
+
+    private func advanceWide(until deadline: TimeInterval, limit: Int = 2048) throws {
+        for review in [homeReview, simulatorReview, dataReview].compactMap({ $0 }) where !review.done {
+            let before = review.entries
+            try review.advance(until: deadline, limit: limit)
+            coverage.entriesVisited += review.entries - before
+        }
     }
 
     private func record(_ error: Error, root: CleanScanRoot, at url: URL, block: Bool) {
@@ -156,6 +205,7 @@ private final class CleanScanPass {
     private static func catalog(home: URL, environment: [String: String]) -> [CleanScanRoot] {
         let known: [(String, String, CleanCategory)] = [
             (".ollama/models", "Ollama model store", .aiModels),
+            (".cache/huggingface/hub/blobs", "Hugging Face shared blobs", .aiModels),
             (".cache/huggingface/hub", "Hugging Face and MLX Hub downloads", .aiModels),
             (".lmstudio/models", "LM Studio model store", .aiModels),
             ("Library/Developer/Xcode/DerivedData", "Xcode build artifacts", .developer),
@@ -166,7 +216,7 @@ private final class CleanScanPass {
             ("Library/pnpm/store", "pnpm store", .developer),
             ("Library/Caches/Yarn", "Yarn classic cache", .developer),
             (".yarn/berry/cache", "Yarn global cache", .developer),
-            ("Library/Caches/Homebrew/downloads", "Homebrew downloads", .developer),
+            ("Library/Caches/Homebrew", "Homebrew cache", .developer),
             ("Library/Caches/pip", "pip download cache", .developer),
             (".cache/uv", "uv download cache", .developer),
             ("Library/Caches/uv", "uv download cache", .developer),
@@ -304,7 +354,7 @@ private final class CleanMapCursor {
 
     private func isAnotherRoot(_ url: URL) -> Bool {
         let partialPath = url.path.dropFirst(home.path.count + 1)
-        let known: Set<String> = ["Library/Logs/CoreSimulator", "Library/Caches/Homebrew/downloads",
+        let known: Set<String> = [".cache/huggingface/hub/blobs", "Library/Logs/CoreSimulator", "Library/Caches/Homebrew",
                                   "Library/Caches/Yarn", "Library/Caches/pip", "Library/Caches/uv"]
         return url.path.hasPrefix(home.path + "/") && known.contains(String(partialPath))
     }
