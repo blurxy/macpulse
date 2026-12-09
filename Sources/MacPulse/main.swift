@@ -8,6 +8,16 @@ MainActor.assumeIsolated {
         return URL(fileURLWithPath: arguments[index + 1])
     }
 
+    if let destination = option("--render-clean-fixtures") {
+        _ = NSApplication.shared
+        do { try CleanProof.render(in: destination) }
+        catch {
+            FileHandle.standardError.write(Data("Clean screenshots could not be rendered.\n".utf8))
+            exit(1)
+        }
+        exit(0)
+    }
+
     let support = MacPulseData.directory
     let label = Monitor.agentLabel
     let legacyAgent = arguments.isEmpty && FileManager.default.fileExists(atPath: Monitor.agentFile.path)

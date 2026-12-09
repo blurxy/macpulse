@@ -65,15 +65,20 @@ actor AgentTools {
         tool("release_slot", "Release a slot using its hold ID.", properties: [
             "hold_id": ["type": "string"]
         ], required: ["hold_id"]),
-        tool("slot_status", "List current holders, reasons, and seconds remaining.")
+        tool("slot_status", "List current holders, reasons, and seconds remaining."),
+        tool("reclaimable_space", "Read aggregate estimates from MacPulse Clean's last on-screen scan.",
+             properties: [
+                "category": ["type": "string", "enum": .array(CleanCategory.allCases.map { .string($0.rawValue) })],
+                "max_age_seconds": ["type": "integer", "minimum": 30, "maximum": 86_400, "default": 1800]
+             ], annotations: .init(readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false))
     ]
 
     private static func tool(_ name: String, _ description: String, properties: [String: Value] = [:],
-                             required: [Value] = []) -> Tool {
+                             required: [Value] = [], annotations: Tool.Annotations = nil) -> Tool {
         Tool(name: name, description: description, inputSchema: [
             "type": "object", "properties": .object(properties), "required": .array(required),
             "additionalProperties": false
-        ])
+        ], annotations: annotations)
     }
 
     func call(_ request: CallTool.Parameters) async -> CallTool.Result {
@@ -92,6 +97,7 @@ actor AgentTools {
                 let released = try slots.release(id)
                 output = ["status": released ? "released" : "not_found", "hold_id": .string(id)]
             case "slot_status": output = ["holders": .array(try slots.status().map { holder($0) })]
+            case "reclaimable_space": output = try reclaimableSpace(args)
             default: throw ToolError("Unknown tool.")
             }
             let encoder = JSONEncoder()
@@ -102,6 +108,45 @@ actor AgentTools {
         } catch {
             return .init(content: [.text(text: error.localizedDescription, annotations: nil, _meta: nil)], isError: true)
         }
+    }
+
+    private func reclaimableSpace(_ args: [String: Value]) throws -> Value {
+        guard Set(args.keys).isSubset(of: ["category", "max_age_seconds"]) else {
+            throw ToolError("Use only category and max_age_seconds.")
+        }
+        let category: CleanCategory?
+        if let requested = args["category"] {
+            guard case .string(let name) = requested, let known = CleanCategory(rawValue: name) else {
+                throw ToolError("Choose a category from the tool's category list.")
+            }
+            category = known
+        } else { category = nil }
+        let maxAge: Int
+        if let requested = args["max_age_seconds"] {
+            guard case .int(let seconds) = requested, CleanSummary.ageRange.contains(seconds) else {
+                throw ToolError("Enter an integer from 30 to 86400 for max_age_seconds.")
+            }
+            maxAge = seconds
+        } else { maxAge = CleanSummary.defaultAge }
+        let result = CleanSummary.read(in: directory, maxAge: maxAge)
+        let summary = result.snapshot
+        let categories = summary?.categories.filter { category == nil || $0.category == category }
+        return [
+            "schema_version": .int(CleanSummary.version),
+            "status": .string(result.status.rawValue),
+            "scanned_at": summary.map { iso($0.scannedAt) } ?? .null,
+            "age_seconds": result.age.map(Value.int) ?? .null,
+            "coverage": try summary.map { try Value($0.coverage) } ?? .null,
+            "free_bytes": summary?.freeBytes.map { .int(Int($0)) } ?? .null,
+            "allocated_candidate_bytes_upper_bound": categories.map { rows in
+                .int(rows.reduce(0) { total, row in
+                    let (sum, overflow) = total.addingReportingOverflow(Int(row.allocatedCandidateBytesUpperBound))
+                    return overflow ? Int.max : sum
+                })
+            } ?? .null,
+            "categories": try categories.map { try Value($0) } ?? .null,
+            "message": summary == nil ? "Open MacPulse Clean and run a scan to publish estimates." : .null
+        ]
     }
 
     private func claim(_ args: [String: Value]) async throws -> Value {

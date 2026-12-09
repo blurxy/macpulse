@@ -5,6 +5,7 @@ struct LivePanel: View {
     @ObservedObject var dashboard: Dashboard
     var openHistory: (UUID?) -> Void
     var openSettings: () -> Void
+    var openClean: () -> Void
     var quit: () -> Void
     var resized: (CGFloat) -> Void
     @Environment(\.colorScheme) private var scheme
@@ -28,7 +29,17 @@ struct LivePanel: View {
                     section { today }
                     if !live.status.isEmpty {
                         section {
-                            ForEach(live.status, id: \.self) { Text($0).foregroundStyle(.secondary) }
+                            ForEach(live.status, id: \.self) { status in
+                                if status.hasPrefix("Disk space low:") {
+                                    HStack {
+                                        Label(status, systemImage: "internaldrive")
+                                        Spacer()
+                                        Button("Free space", action: openClean).buttonStyle(.link)
+                                    }.foregroundStyle(.secondary)
+                                } else {
+                                    Text(status).foregroundStyle(.secondary)
+                                }
+                            }
                         }
                     }
                 }
@@ -42,6 +53,8 @@ struct LivePanel: View {
 
             HStack {
                 Button { openHistory(nil) } label: { Label("Heat log", systemImage: "list.bullet") }
+                Spacer()
+                Button(action: openClean) { Label("Clean", systemImage: "sparkle") }
                 Spacer()
                 Button(action: openSettings) { Label("Settings…", systemImage: "gearshape") }
                 Spacer()

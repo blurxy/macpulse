@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>MacPulse Clean — Scan results</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --panel: #f6f4fc;
+  --bar: #fcfbff;
+  --hero-a: #e5d9ff;
+  --hero-b: #e0eeff;
+  --card: #fff;
+  --line: #d9d5ea;
+  --ink: #201a32;
+  --quiet: #514966;
+  --button: #5130ac;
+  --ai: #6334b8;
+  --dev: #006e66;
+  --apps: #315bb1;
+  --system: #8c4400;
+  --track: #c7c1da;
+  --mapped: #705ab8;
+  --candidate: #723bcc;
+  --free: #007d72;
+  --caution: #784300;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --panel: #151525;
+    --bar: #19182b;
+    --hero-a: #322657;
+    --hero-b: #1b2543;
+    --card: #20223a;
+    --line: #383752;
+    --ink: #f6f4ff;
+    --quiet: #c2bcd9;
+    --button: #6745c7;
+    --ai: #ba9aff;
+    --dev: #6adcce;
+    --apps: #91b5ff;
+    --system: #ffbd84;
+    --track: #494467;
+    --mapped: #9584cf;
+    --candidate: #c9a5ff;
+    --free: #6adcce;
+    --caution: #ffcd8c;
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; }
+body { font: 13px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
+button { font: inherit; }
+button:focus-visible { outline: 2px solid var(--ai); outline-offset: 2px; }
+.popover {
+  width: min(380px, 100%);
+  height: 590px;
+  margin-inline: auto;
+  display: grid;
+  grid-template-rows: 54px minmax(0, 1fr) 68px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  overflow: hidden;
+  background: var(--panel);
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.top, .footer {
+  background: var(--bar);
+  padding-inline: 14px;
+  align-items: center;
+}
+.top {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  border-bottom: 1px solid var(--line);
+}
+.top h1 { margin: 0; font-size: 17px; font-weight: 650; }
+.nav, .expand, .map {
+  border: 0;
+  background: transparent;
+  color: var(--quiet);
+  padding: 0;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.nav { justify-self: start; min-width: 44px; }
+.expand { justify-self: end; justify-content: end; min-width: 44px; }
+.icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.content {
+  padding: 14px 14px 11px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.hero {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 90px;
+  gap: 10px;
+  padding: 16px;
+  min-height: 157px;
+  align-items: center;
+  border: 1px solid color-mix(in srgb, var(--ai) 36%, var(--line));
+  border-radius: 16px;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at 102% 7%, color-mix(in srgb, var(--candidate) 20%, transparent), transparent 65%),
+    linear-gradient(125deg, var(--hero-a), var(--hero-b));
+}
+.hero-art {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 194px;
+  height: 100%;
+  z-index: -1;
+  color: var(--ai);
+  opacity: .24;
+}
+.hero-copy p { margin: 0; }
+.metric {
+  display: block;
+  margin: 6px 0 5px;
+  font: 650 40px/.97 ui-rounded, "SF Pro Rounded", -apple-system, system-ui, sans-serif;
+  letter-spacing: -.055em;
+  white-space: nowrap;
+}
+.metric small { font-size: .48em; font-weight: 650; letter-spacing: -.01em; }
+.metric-label { color: var(--ink); font-size: 13px; font-weight: 650; }
+.hero-copy .disk-free { color: var(--caution); font-size: 11px; margin-top: 3px; }
+.hero-copy .disk-name { display: flex; gap: 5px; align-items: center; color: var(--quiet); font-size: 11px; font-weight: 600; }
+.ring { width: 90px; height: 90px; display: grid; place-items: center; position: relative; }
+.ring svg { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); }
+.ring circle { fill: none; stroke-width: 7; }
+.ring .ring-track { stroke: var(--track); }
+.ring .ring-used { stroke: var(--mapped); stroke-dasharray: 94.5 5.5; }
+.ring .ring-candidate { stroke: var(--candidate); stroke-dasharray: 3.8 96.2; stroke-dashoffset: -94.5; }
+.ring .ring-free { stroke: var(--free); stroke-dasharray: 1.7 98.3; stroke-dashoffset: -98.3; }
+.capacity { text-align: center; font-size: 11px; color: var(--quiet); }
+.capacity b { display: block; font-size: 17px; line-height: 1.05; color: var(--ink); }
+.section-head { display: flex; min-height: 44px; margin-top: 2px; align-items: center; justify-content: space-between; }
+.section-head h2 { margin: 0; font-size: 13px; font-weight: 650; }
+.map { color: var(--ai); }
+.cards { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.card {
+  --category: var(--ai);
+  position: relative;
+  isolation: isolate;
+  min-height: 92px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  text-align: left;
+  color: var(--ink);
+  padding: 9px 10px;
+  overflow: hidden;
+  display: grid;
+  align-content: center;
+  justify-items: start;
+}
+.card.dev { --category: var(--dev); }
+.card.apps { --category: var(--apps); }
+.card.system { --category: var(--system); }
+.card-art {
+  width: 56px;
+  height: 50px;
+  position: absolute;
+  right: 2px;
+  bottom: 20px;
+  opacity: .52;
+  pointer-events: none;
+  z-index: -1;
+  color: var(--category);
+  background: radial-gradient(ellipse at center, color-mix(in srgb, var(--category) 17%, transparent), transparent 69%);
+}
+.card .name {
+  font-weight: 650;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.card .name .icon { color: var(--category); }
+.card strong { font-size: 20px; line-height: 1.1; letter-spacing: -.04em; margin: 5px 0 3px; }
+.card small { font-size: 10px; color: var(--quiet); }
+.caption {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  color: var(--quiet);
+  font-size: 11px;
+  line-height: 1.35;
+  margin: 12px 0 0;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--line);
+}
+.caption .icon { color: var(--ai); }
+.footer {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  border-top: 1px solid var(--line);
+}
+.footer p { margin: 0; color: var(--quiet); font-size: 11px; }
+.footer p strong { color: var(--ink); display: block; font-size: 12px; }
+.primary {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  justify-content: center;
+  min-width: 132px;
+  min-height: 44px;
+  padding: 7px 12px;
+  border: 1px solid color-mix(in srgb, var(--button) 76%, white);
+  border-radius: 10px;
+  background: var(--button);
+  color: white;
+  font-weight: 650;
+}
+@media (max-width: 350px) {
+  .hero { padding: 11px; }
+  .metric { font-size: 34px; }
+  .card { padding-inline: 8px; }
+  .card-art { opacity: .33; }
+}
+@media (prefers-contrast: more) {
+  :root { --line: var(--quiet); }
+  .hero-art, .card-art { opacity: .22; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<main class="popover" aria-label="MacPulse Clean scan results">
+  <header class="top">
+    <button type="button" class="nav" aria-label="Back to Live">
+      <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m12 4-6 6 6 6"/></svg>Live
+    </button>
+    <h1>Clean</h1>
+    <button type="button" class="expand" aria-label="Open Clean window">
+      <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M11 3h6v6M17 3l-6 6M9 17H3v-6m0 6 6-6"/></svg>
+    </button>
+  </header>
+  <div class="content">
+    <section class="hero" aria-label="Storage summary">
+      <svg class="hero-art" viewBox="0 0 194 157" aria-hidden="true">
+        <g fill="none" stroke="currentColor" stroke-width=".8">
+          <circle cx="132" cy="75" r="64"/><circle cx="132" cy="75" r="72" stroke-dasharray="1 4"/>
+          <circle cx="132" cy="75" r="83" opacity=".55"/>
+          <path d="M5 31h30l20 20h26m67-35v18l12 12h35M27 111h26l15-15h18m63 26v11l13 13h32"/>
+        </g>
+        <g fill="currentColor"><circle cx="5" cy="31" r="2"/><circle cx="27" cy="111" r="2"/><circle cx="60" cy="30" r="1.5"/><circle cx="172" cy="104" r="2"/></g>
+      </svg>
+      <div class="hero-copy">
+        <p class="disk-name">
+          <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M6 5h8l3 7v3H3v-3zm-3 7h14m-3 1.5h.2"/></svg>
+          Startup disk
+        </p>
+        <span class="metric">18.6 <small>GB</small></span>
+        <p class="metric-label">Potentially reclaimable</p>
+        <p class="disk-free">8.4 GB free now</p>
+      </div>
+      <div class="ring" role="img" aria-label="494 gigabytes total, 8.4 gigabytes free, up to 18.6 gigabytes of potential cleanup">
+        <svg viewBox="0 0 90 90" aria-hidden="true">
+          <circle class="ring-track" cx="45" cy="45" r="38" pathLength="100"/>
+          <circle class="ring-used" cx="45" cy="45" r="38" pathLength="100"/>
+          <circle class="ring-candidate" cx="45" cy="45" r="38" pathLength="100"/>
+          <circle class="ring-free" cx="45" cy="45" r="38" pathLength="100"/>
+        </svg>
+        <span class="capacity" aria-hidden="true"><b>494</b>GB total</span>
+      </div>
+    </section>
+
+    <section aria-labelledby="findings">
+      <div class="section-head">
+        <h2 id="findings">Scan findings</h2>
+        <button type="button" class="map">Storage map
+          <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg>
+        </button>
+      </div>
+      <div class="cards">
+        <button type="button" class="card">
+          <svg class="card-art" viewBox="0 0 66 58" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width=".8"><rect x="26" y="18" width="20" height="20" rx="4" transform="rotate(-18 36 28)"/><path d="m15 40 12-4m-9-3 10-3m-7-12 7 4m2-10 4 6m8-8 2 7m12 6-8 2m8 5-8 2m3 10-6-6m-4 12-4-9m-11 8 6-10"/></g></svg>
+          <span class="name"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="5" y="5" width="10" height="10" rx="2"/><path d="M8 8h4v4H8zm0-5v2m4-2v2m-4 10v2m4-2v2M3 8h2m-2 4h2m10-4h2m-2 4h2"/></svg>AI models</span>
+          <strong>9.2 GB</strong><small>3 inactive downloads</small>
+        </button>
+        <button type="button" class="card dev">
+          <svg class="card-art" viewBox="0 0 66 58" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width=".85"><rect x="12" y="14" width="45" height="30" rx="5" transform="rotate(-9 35 29)"/><path d="m26 23-7 7 8 5m15-14 8 6-6 7m-7-15-5 17m-9 12h20"/></g></svg>
+          <span class="name"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 5-4 5 4 5m8-10 4 5-4 5m-3-12-2 14"/></svg>Developer</span>
+          <strong>5.8 GB</strong><small>11 build and cache items</small>
+        </button>
+        <button type="button" class="card apps">
+          <svg class="card-art" viewBox="0 0 66 58" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width=".85"><path d="m9 29 24-14 24 12-24 14zM10 35l23 12 23-13M14 43l19 10 19-11"/><path d="m25 23 8 4 8-5m-8 5v7" opacity=".7"/></g></svg>
+          <span class="name"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="m3 8 7-4 7 4-7 4zm0 4 7 4 7-4m-14 3 7 4 7-4"/></svg>App leftovers</span>
+          <strong>2.4 GB</strong><small>5 matched items</small>
+        </button>
+        <button type="button" class="card system">
+          <svg class="card-art" viewBox="0 0 66 58" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width=".85"><circle cx="38" cy="30" r="13"/><circle cx="38" cy="30" r="6"/><path d="M38 13v4m0 26v4M21 30h4m26 0h4M26 18l3 3m18 18 3 3m0-24-3 3M29 39l-3 3"/><circle cx="19" cy="43" r="4"/><circle cx="54" cy="16" r="3"/></g></svg>
+          <span class="name"><svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="3"/><path d="M10 2v2m0 12v2M2 10h2m12 0h2M4 4l2 2m8 8 2 2m0-12-2 2m-8 8-2 2"/></svg>System data</span>
+          <strong>1.2 GB</strong><small>8 caches and old logs</small>
+        </button>
+      </div>
+    </section>
+
+    <p class="caption">
+      <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5h12M8 5V3h4v2m2 2-.6 10H6.6L6 7m3 2v5m2-5v5"/></svg>
+      <span>Selected files move to Trash. Space may stay in use until you empty it.</span>
+    </p>
+  </div>
+  <footer class="footer">
+    <p><strong>27 items to review</strong>Scan finished just now</p>
+    <button type="button" class="primary">Review items
+      <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12m-5-5 5 5-5 5"/></svg>
+    </button>
+  </footer>
+</main>
+</body>
+</html>

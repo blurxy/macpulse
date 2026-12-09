@@ -1,0 +1,310 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+enum CleanRuleID: String, Codable, CaseIterable, Sendable {
+    case sparkle = "sparkle_download.v1"
+    case appLog = "app_rotated_log.v1"
+    case ollamaManifest = "ollama_manifest.v1"
+    case ollamaBlob = "ollama_unreferenced_blob.v1"
+    case huggingFace = "hugging_face_repo.v1"
+    case lmStudio = "lm_studio_download.v1"
+    case xcodeBuild = "xcode_build.v1"
+    case simLog = "simulator_rotated_log.v1"
+    case npm = "npm_download.v1"
+    case pnpm = "pnpm_unreferenced_store.v1"
+    case yarnClassic = "yarn_classic_cache.v1"
+    case yarnBerry = "yarn_berry_archive.v1"
+    case homebrew = "homebrew_obsolete_download.v1"
+    case pip = "pip_download.v1"
+    case uv = "uv_independent_download.v1"
+    case application = "application_bundle.v1"
+    case appData = "app_specific_data.v1"
+    case appCache = "uninstall_cache_log.v1"
+    case appContainer = "uninstall_entitled_container.v1"
+    case launchAgent = "uninstall_legacy_agent.v1"
+
+    var category: CleanCategory {
+        switch self {
+        case .ollamaManifest, .ollamaBlob, .huggingFace, .lmStudio: return .aiModels
+        case .xcodeBuild, .simLog, .npm, .pnpm, .yarnClassic, .yarnBerry, .homebrew, .pip, .uv: return .developer
+        case .application, .appData, .appCache, .appContainer, .launchAgent: return .appLeftovers
+        case .sparkle, .appLog: return .systemData
+        }
+    }
+
+    var model: Bool { category == .aiModels }
+
+    // This is the complete set of writable path shapes. Catalog evidence is
+    // required in addition to a shape match, including for restores.
+    func accepts(_ location: CleanLocation, home: URL) -> Bool {
+        let p = location.components
+        guard p.allSatisfy(CleanDirectory.validName), !CleanBoundary.protected(location.url, home: home) else { return false }
+        if self == .application, location.root.path == "/" {
+            return p.count == 2 && p[0] == "Applications" && p[1].hasSuffix(".app")
+        }
+        guard location.root.path == home.path else { return false }
+        switch self {
+        case .sparkle:
+            return p.count == 6 && p.starts(with: ["Library", "Caches"]) && Self.thirdPartyID(p[2]) &&
+                p[3...4].elementsEqual(["org.sparkle-project.Sparkle", "PersistentDownloads"])
+        case .appLog:
+            return p.count == 4 && p.starts(with: ["Library", "Logs"]) && Self.thirdPartyID(p[2]) && Self.rotated(p[3])
+        case .ollamaManifest:
+            return p.count == 7 && p.starts(with: [".ollama", "models", "manifests"]) &&
+                p[3...].allSatisfy { Self.validID($0) && !$0.hasPrefix(".") }
+        case .ollamaBlob:
+            return p.count == 4 && p.starts(with: [".ollama", "models", "blobs"]) &&
+                p[3].hasPrefix("sha256-") && Self.hex(String(p[3].dropFirst(7)), length: 64)
+        case .huggingFace:
+            return p.count == 4 && p.starts(with: [".cache", "huggingface", "hub"]) && Self.hubName(p[3])
+        case .lmStudio:
+            return p.count >= 5 && p.count <= 6 && p.starts(with: [".lmstudio", "models"]) &&
+                Self.validID(p[2]) && Self.validID(p[3]) && ["gguf", "safetensors"].contains(location.url.pathExtension.lowercased())
+        case .xcodeBuild:
+            guard p.starts(with: ["Library", "Developer", "Xcode", "DerivedData"]) else { return false }
+            return (p.count == 5 && p[4] == "ModuleCache.noindex") ||
+                (p.count == 7 && p[5] == "Build" && ["Intermediates.noindex", "Products"].contains(p[6]))
+        case .simLog:
+            return p.count == 5 && p.starts(with: ["Library", "Logs", "CoreSimulator"]) &&
+                UUID(uuidString: p[3]) != nil && Self.rotated(p[4])
+        case .npm:
+            return p.count == 3 && p.starts(with: [".npm", "_cacache"]) &&
+                ["content-v2", "index-v5"].contains(p[2])
+        case .pnpm:
+            return p.count == 5 && p.starts(with: ["Library", "pnpm", "store"]) &&
+                p[3].range(of: "^v[0-9]+$", options: .regularExpression) != nil
+        case .yarnClassic:
+            return p.count == 5 && p.starts(with: ["Library", "Caches", "Yarn"]) &&
+                p[3].range(of: "^v[0-9]+$", options: .regularExpression) != nil && p[4].hasPrefix("npm-")
+        case .yarnBerry:
+            return p.count == 4 && p.starts(with: [".yarn", "berry", "cache"]) && p[3].hasSuffix(".zip")
+        case .homebrew:
+            return p.count == 5 && p.starts(with: ["Library", "Caches", "Homebrew", "downloads"]) &&
+                Self.hex(String(p[4].prefix(64)), length: 64) && p[4].dropFirst(64).hasPrefix("--")
+        case .pip:
+            return p.count == 5 && p.starts(with: ["Library", "Caches", "pip"]) &&
+                ["http-v2", "wheels"].contains(p[3]) && Self.hex(p[4], length: 1)
+        case .uv:
+            let prefixes = [[".cache", "uv"], ["Library", "Caches", "uv"]]
+            return prefixes.contains { prefix in
+                p.count == prefix.count + 2 && p.starts(with: prefix) &&
+                    p[prefix.count].range(of: "^simple-v[0-9]+$", options: .regularExpression) != nil
+            }
+        case .application:
+            return p.count == 2 && p[0] == "Applications" && p[1].hasSuffix(".app")
+        case .appData:
+            guard p.count == 3, p[0] == "Library" else { return false }
+            switch p[1] {
+            case "Application Support": return Self.thirdPartyID(p[2])
+            case "Preferences": return p[2].hasSuffix(".plist") && Self.thirdPartyID(String(p[2].dropLast(6)))
+            case "Saved Application State":
+                return p[2].hasSuffix(".savedState") && Self.thirdPartyID(String(p[2].dropLast(11)))
+            default: return false
+            }
+        case .appCache:
+            return p.count == 3 && p[0] == "Library" && ["Caches", "Logs"].contains(p[1]) && Self.thirdPartyID(p[2])
+        case .appContainer:
+            return p.count == 3 && p[0] == "Library" && ["Containers", "Group Containers"].contains(p[1]) &&
+                Self.thirdPartyID(p[2])
+        case .launchAgent:
+            return p.count == 3 && p.starts(with: ["Library", "LaunchAgents"]) &&
+                p[2].hasSuffix(".plist") && Self.thirdPartyID(String(p[2].dropLast(6)))
+        }
+    }
+
+    static func validID(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.count <= 255 && text.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0)
+        }
+    }
+
+    static func thirdPartyID(_ value: String) -> Bool {
+        let id = CleanBoundary.key(value)
+        return validID(value) && value.split(separator: ".").count >= 2 &&
+            !id.hasPrefix("com.apple.") && !id.hasPrefix("app.macpulse.") &&
+            !id.hasPrefix("group.com.apple.") && !id.hasSuffix(".mobileme")
+    }
+
+    static func hex(_ value: String, length: Int) -> Bool {
+        value.utf8.count == length && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func rotated(_ name: String) -> Bool {
+        name.range(of: #"^[\w.-]+\.log(?:\.[0-9]{1,8}(?:\.gz)?|\.gz)$"#,
+                   options: .regularExpression) != nil
+    }
+
+    static func hubName(_ name: String) -> Bool {
+        guard name.hasPrefix("models--"), validID(name) else { return false }
+        let parts = name.components(separatedBy: "--")
+        return parts.count == 3 && parts.dropFirst().allSatisfy { !$0.isEmpty && !$0.hasPrefix(".") }
+    }
+}
+
+struct CleanTreeStamp: Codable, Equatable, Sendable {
+    let identity: CleanPathIdentity
+    let descendants: Data
+    let size: CleanSize
+    let entries: Int
+}
+
+struct CleanReviewedObject: Codable, Equatable, Sendable {
+    let rule: CleanRuleID
+    let location: CleanLocation
+    let parent: CleanPathIdentity
+    let stamp: CleanTreeStamp
+    let owner: String
+}
+
+struct CleanPolicy: Sendable {
+    let home: URL
+    let device: Int32
+
+    init(home: URL) throws {
+        self.home = home
+        device = try CleanDirectory.open(home).identity().inode.device
+    }
+
+    func inspect(_ location: CleanLocation, rule: CleanRuleID, owner: String,
+                 deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 4) throws -> CleanReviewedObject {
+        guard rule.accepts(location, home: home) else { throw CleanFailure.forbidden }
+        let parent = try location.parent(device: device, exact: true) { directory in
+            let info = try directory.identity()
+            guard !info.isDataless, !info.isImmutable, !(try CleanBoundary.gitMetadata(in: directory))
+            else { throw CleanFailure.forbidden }
+        }
+        let identity = try parent.identity()
+        guard identity.uid == getuid(), identity.mode & 0o200 != 0, identity.mode & 0o022 == 0 else {
+            throw CleanFailure.notOwned
+        }
+        let stamp = try tree(parent: parent, name: location.name, original: location.url, rule: rule, deadline: deadline)
+        return .init(rule: rule, location: location, parent: identity, stamp: stamp, owner: owner)
+    }
+
+    func revalidate(_ object: CleanReviewedObject) throws {
+        let fresh = try inspect(object.location, rule: object.rule, owner: object.owner)
+        guard fresh.stamp == object.stamp, fresh.parent.sameObject(as: object.parent) else { throw CleanFailure.changed }
+    }
+
+    func tree(parent: CleanDirectory, name: String, original: URL, rule: CleanRuleID,
+              deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 4) throws -> CleanTreeStamp {
+        let first = try parent.identity(name)
+        let hubRoot = first.isDirectory && rule == .huggingFace ? try parent.directory(name) : nil
+        var digest = SHA256()
+        var count = 0
+        var size = CleanSize()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var hardlinks = Set<CleanInode>()
+
+        func read(_ parent: CleanDirectory, _ name: String, _ relative: [String], _ depth: Int) throws {
+            if count % 256 == 0 {
+                try Task.checkCancellation()
+                guard ProcessInfo.processInfo.systemUptime < deadline else { throw CleanFailure.incomplete }
+            }
+            count += 1
+            guard count <= 60_000, depth <= 48 else { throw CleanFailure.incomplete }
+            let url = relative.reduce(original) { $0.appendingPathComponent($1) }
+            guard !CleanBoundary.protected(url, home: home) else { throw CleanFailure.forbidden }
+            let info = try parent.identity(name)
+            guard info.inode.device == device else { throw CleanFailure.wrongVolume }
+            guard info.uid == getuid(), info.mode & 0o022 == 0 || info.isLink else { throw CleanFailure.notOwned }
+            guard !info.isImmutable, !info.isDataless else { throw CleanFailure.forbidden }
+            if info.isLink {
+                guard let hubRoot, relative.count >= 3, relative[0] == "snapshots" else { throw CleanFailure.forbidden }
+                let target = try parent.link(name)
+                try Self.requireHubLink(target, from: relative, in: hubRoot)
+                digest.update(data: Data(target.utf8))
+            } else if !info.isFile && !info.isDirectory {
+                throw CleanFailure.forbidden
+            }
+            if !relative.isEmpty {
+                try Self.requireContents(relative, info: info, for: rule)
+                digest.update(data: try encoder.encode(relative))
+                digest.update(data: try encoder.encode(info))
+            }
+            if !info.isFile || info.links == 1 || hardlinks.insert(info.inode).inserted {
+                size.add(info.size)
+            }
+            guard info.isDirectory else { return }
+            let child = try parent.directory(name)
+            guard try child.identity() == info, !(try CleanBoundary.gitMetadata(in: child)) else {
+                throw CleanFailure.forbidden
+            }
+            let children = try child.names(limit: 60_000 - count).sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+            guard Set(children.map(CleanBoundary.key)).count == children.count else { throw CleanFailure.forbidden }
+            for component in children { try read(child, component, relative + [component], depth + 1) }
+            guard try child.identity() == info, try parent.identity(name) == info else { throw CleanFailure.changed }
+        }
+
+        try read(parent, name, [], 0)
+        guard try parent.identity(name) == first else { throw CleanFailure.changed }
+        return .init(identity: first, descendants: Data(digest.finalize()), size: size, entries: count)
+    }
+
+    private static func requireHubLink(_ target: String, from source: [String], in root: CleanDirectory) throws {
+        guard !target.hasPrefix("/") else { throw CleanFailure.forbidden }
+        var parts = Array(source.dropLast())
+        for name in target.components(separatedBy: "/") {
+            if name == ".." {
+                guard !parts.isEmpty else { throw CleanFailure.forbidden }
+                parts.removeLast()
+            } else if name != "." {
+                guard CleanDirectory.validName(name) else { throw CleanFailure.forbidden }
+                parts.append(name)
+            }
+        }
+        guard parts.count == 2, parts[0] == "blobs", validHubHash(parts[1]) else { throw CleanFailure.forbidden }
+        let blobs = try root.directory("blobs")
+        guard try blobs.identity(parts[1]).isFile else { throw CleanFailure.forbidden }
+    }
+
+    static func validHubHash(_ name: String) -> Bool {
+        CleanRuleID.hex(name, length: 40) || CleanRuleID.hex(name, length: 64)
+    }
+
+    private static func requireContents(_ path: [String], info: CleanPathIdentity, for rule: CleanRuleID) throws {
+        let name = path.last ?? ""
+        let lower = CleanBoundary.key(name)
+        guard !lower.hasSuffix(".incomplete"), !lower.hasSuffix(".partial"), !lower.hasSuffix(".download"),
+              !["cookies", "token", "tokens", "credentials", "credentials.json", "login data"].contains(lower)
+        else { throw CleanFailure.forbidden }
+
+        let allowed: Bool
+        switch rule {
+        case .huggingFace:
+            switch path[0] {
+            case "blobs": allowed = path.count == 1 ? info.isDirectory : path.count == 2 && info.isFile &&
+                validHubHash(name) && info.links == 1
+            case "refs": allowed = !info.isLink && (info.isDirectory || info.bytes <= 64)
+            case "snapshots":
+                allowed = path.count == 1 ? info.isDirectory : CleanRuleID.hex(path[1], length: 40) &&
+                    (info.isDirectory || (path.count >= 3 && info.isLink))
+            case ".no_exist": allowed = info.isDirectory || (info.isFile && info.bytes == 0)
+            default: allowed = false
+            }
+        case .npm:
+            allowed = (info.isDirectory || info.isFile) && CleanRuleID.hex(name, length: name.count) &&
+                [2, 60, 64, 124].contains(name.count) || info.isDirectory && name == "sha512"
+        case .pip:
+            let stem = name.hasSuffix(".body") ? String(name.dropLast(5)) : name
+            allowed = info.isDirectory && CleanRuleID.hex(name, length: 1) ||
+                info.isFile && (CleanRuleID.hex(stem, length: 56) || name == "origin.json" || name.hasSuffix(".whl"))
+        case .appCache, .appData, .appContainer:
+            // A matching bundle identifier proves the owner, not the nature
+            // of a nested backup, model store, project, or document.
+            let sensitiveExtensions: Set<String> = ["pdf", "doc", "docx", "xlsx", "pages", "numbers", "key",
+                                                    "gguf", "safetensors", "photoslibrary", "xcodeproj", "xcworkspace"]
+            allowed = !sensitiveExtensions.contains((lower as NSString).pathExtension) &&
+                !["documents", "desktop", "downloads", "projects", "models", "venv", "mail", "photos"].contains(lower)
+        case .xcodeBuild:
+            allowed = !["sourcepackages", "checkouts", "archives", "keychains"].contains(lower) &&
+                !lower.hasSuffix(".xcarchive") && !lower.hasSuffix(".mobileprovision")
+        case .appLog, .simLog, .ollamaManifest, .ollamaBlob, .lmStudio, .homebrew, .yarnBerry, .launchAgent:
+            allowed = false
+        default: allowed = true
+        }
+        guard allowed else { throw CleanFailure.forbidden }
+    }
+}

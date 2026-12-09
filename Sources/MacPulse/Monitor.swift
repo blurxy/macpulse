@@ -19,6 +19,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
     private let legacyAgent: Bool
     private let dumpURL: URL?
     private let dashboard: Dashboard
+    private let clean: CleanSession
     private let storage: HistoryStorage
     private let slots: SlotStore
     private let agentStateURL: URL
@@ -80,7 +81,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         self?.macmonStatus = $0
     })
 
-    private enum Surface: String { case settings, history, weekly }
+    private enum Surface: String { case settings, history, weekly, clean }
     private var interval: Int { highFrequency ? 1000 : configuration.sampleIntervalMS }
     private var proofControl: URL? { isolated ? directory.appendingPathComponent(".proof-command") : nil }
 
@@ -90,6 +91,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         agentStateURL = AgentState.url(in: directory)
         self.isolated = isolated
         self.dumpURL = dumpURL
+        clean = CleanSession(directory: directory, isolated: isolated)
         let legacy = !isolated && FileManager.default.fileExists(atPath: Self.agentFile.path)
         legacyAgent = legacy
         let configURL = directory.appendingPathComponent("config.json")
@@ -111,6 +113,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         dashboard = Dashboard(configuration: loaded)
         storage = HistoryStorage(directory: directory, eventByteLimit: loaded.logBytes)
         super.init()
+        clean.diskDidChange = { [weak self] in self?.checkDisk() }
         lockFD = open(directory.appendingPathComponent(".lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
     }
 
@@ -138,8 +141,11 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
             .init(identifier: "heat", actions: [.init(identifier: "open", title: "Open Heat Log", options: [.foreground])],
                   intentIdentifiers: []),
             .init(identifier: "weekly", actions: [.init(identifier: "open", title: "Open Summary", options: [.foreground])],
+                  intentIdentifiers: []),
+            .init(identifier: "disk", actions: [.init(identifier: "openClean", title: "Free space", options: [.foreground])],
                   intentIdentifiers: [])
         ])
+        installWindowMenu()
         pruneHistory()
         scheduleWeekly()
         updateLoginStatus()
@@ -182,16 +188,20 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
     private func showPopover() {
         guard !popover.isShown, let button = item.button else { return }
         popover.appearance = appearanceOverride
-        popover.contentViewController = NSHostingController(rootView: LivePanel(
-            dashboard: dashboard, openHistory: { [weak self] in self?.showHistory($0) },
-            openSettings: { [weak self] in self?.showSettings() },
-            quit: { NSApp.terminate(nil) }, resized: { [weak self] height in
-                DispatchQueue.main.async {
-                    guard let self, self.popover.isShown else { return }
-                    self.measuredPanelHeight = height
-                    self.resizePanel()
-                }
-            }
+        popover.contentViewController = NSHostingController(rootView: CleanPopover(session: clean,
+            live: LivePanel(dashboard: dashboard, openHistory: { [weak self] in self?.showHistory($0) },
+                openSettings: { [weak self] in self?.showSettings() }, openClean: { [weak self] in self?.openClean() },
+                quit: { NSApp.terminate(nil) }, resized: { [weak self] height in
+                    DispatchQueue.main.async {
+                        guard let self, self.popover.isShown, !self.clean.panelActive else { return }
+                        self.measuredPanelHeight = height
+                        self.resizePanel()
+                    }
+                }),
+            goLive: { [weak self] in
+                self?.clean.panelActive = false
+                self?.resizePanel()
+            }, expand: { [weak self] in self?.showCleanWindow() }
         ))
         popover.contentSize = NSSize(width: 380, height: panelHeight)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -202,6 +212,40 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         popover.contentViewController = nil
         measuredPanelHeight = nil
         updateCadence()
+    }
+
+    private func openClean() {
+        clean.open()
+        if let window = windows[.clean], window.isVisible, !window.isMiniaturized {
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        showPopover()
+        resizePanel()
+    }
+
+    @objc private func showCleanWindow() {
+        clean.open()
+        showWindow(.clean, title: "MacPulse Clean", size: NSSize(width: 760, height: 620)) {
+            CleanView(session: clean, expanded: true, goLive: {}, expand: {})
+        }
+        windows[.clean]?.contentMinSize = NSSize(width: 480, height: 420)
+    }
+
+    private func installWindowMenu() {
+        let menu = NSApp.mainMenu ?? NSMenu()
+        let windows = NSApp.windowsMenu ?? NSMenu(title: "Window")
+        if NSApp.windowsMenu == nil {
+            let item = NSMenuItem()
+            item.submenu = windows
+            menu.addItem(item)
+            NSApp.mainMenu = menu
+            NSApp.windowsMenu = windows
+        }
+        let item = NSMenuItem(title: "Open Clean", action: #selector(showCleanWindow), keyEquivalent: "")
+        item.target = self
+        windows.addItem(item)
     }
 
     private func showSettings(_ tab: SettingsTab? = nil) {
@@ -710,9 +754,10 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         let id = UUID(uuidString: response.notification.request.identifier)
         let category = response.notification.request.content.categoryIdentifier
         let weekly = category == "weekly"
-        if response.actionIdentifier != UNNotificationDismissActionIdentifier, category != "disk" {
+        if response.actionIdentifier != UNNotificationDismissActionIdentifier {
             Task { @MainActor in
-                if weekly { self.showWeekly() }
+                if category == "disk" { self.openClean() }
+                else if weekly { self.showWeekly() }
                 else { self.showHistory(id) }
             }
         }
@@ -721,7 +766,8 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
 
     private var panelHeight: CGFloat {
         let available = (item.button?.window?.screen?.visibleFrame.height ?? 720) - 44
-        return min(measuredPanelHeight.map(ceil) ?? 590, max(260, available))
+        let desired = clean.panelActive ? 590 : measuredPanelHeight.map(ceil) ?? 590
+        return min(desired, max(260, available))
     }
 
     private func resizePanel() {
@@ -924,6 +970,8 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
             case "light": appearanceOverride = NSAppearance(named: .aqua)
             case "system": appearanceOverride = nil
             case "panel": showPopover()
+            case "clean": openClean()
+            case "clean-scan": clean.scan()
             case "settings":
                 showSettings(SettingsTab.allCases.first(where: { $0.icon == parts.last }))
             case "history": showHistory(parts.dropFirst().first.flatMap(UUID.init(uuidString:)))
