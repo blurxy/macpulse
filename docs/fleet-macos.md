@@ -11,3 +11,7 @@ MacPulse uses `/usr/local/bin/tailscale whois --json` with the actual TCP peer a
 3. Keep the configuration files user-owned with mode `0600`. Restart the services after saving their files and check the Mac peer in the OmarchyPulse Fleet panel.
 
 A name-only entry is valid. Each configured outbound address must have an outbound token. Every token in one file must be distinct, including across directions and differences in letter case. A Mac peer entry only needs the inbound fields for OmarchyPulse to poll it.
+
+## Local Network permission
+
+macOS withholds incoming tailnet connections from an app until it has Local Network permission. The bundle declares `NSLocalNetworkUsageDescription`, so macOS asks once the first time a peer connects. Allow it, or turn on MacPulse in System Settings > Privacy & Security > Local Network. Without it, peers connect but get no reply.

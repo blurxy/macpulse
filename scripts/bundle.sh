@@ -23,6 +23,7 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
     <key>LSMinimumSystemVersion</key><string>14.4</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>MacPulse serves its optional Fleet summary to your paired tailnet machines.</string>
 </dict>
 </plist>
 PLIST
