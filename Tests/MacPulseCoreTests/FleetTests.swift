@@ -176,7 +176,7 @@ final class FleetTests: XCTestCase {
 
     func testSummaryEncodingIncludesOnlyV1FieldsWithNullsAndCounts() throws {
         let summary = FleetSummary(reading: nil, disk: .init(freeBytes: 200, totalBytes: 100),
-                                   slotKinds: [.gpuModel, .heavyBuild, .heavyBuild])
+                                   slotKinds: [.gpuModel, .heavyBuild, .heavyBuild], loadAverage: nil)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(summary)) as? [String: Any])
         let metrics = ["cpu_temp_c", "gpu_temp_c", "load_1m", "cpu_busy_pct", "free_ram_gb", "free_vram_gb", "disk_pct"]
         XCTAssertEqual(Set(json.keys), Set(metrics + ["slot_count", "slot_categories"]))
@@ -192,14 +192,15 @@ final class FleetTests: XCTestCase {
                                     cpuUsagePct: 0.1, cpuActiveRatio: 0.21, gpuUsage: [],
                                     memory: .init(ramTotal: 16 << 30, ramUsage: 10 << 30, swapTotal: 0,
                                                   swapUsage: 0, pressureLevel: nil, pressurePercent: nil))
-        let summary = FleetSummary(reading: reading, disk: .init(freeBytes: 20, totalBytes: 100), slotKinds: [])
+        let summary = FleetSummary(reading: reading, disk: .init(freeBytes: 20, totalBytes: 100), slotKinds: [],
+                                   loadAverage: 2.456)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(summary)) as? [String: Any])
         XCTAssertEqual(json["cpu_temp_c"] as? Double, 47.5)
         XCTAssertEqual(json["gpu_temp_c"] as? Double, 38)
         XCTAssertEqual(json["cpu_busy_pct"] as? Double, 21)
         XCTAssertEqual(json["free_ram_gb"] as? Double, 6)
         XCTAssertEqual(json["disk_pct"] as? Double, 80)
-        XCTAssertTrue(json["load_1m"] is NSNull)
+        XCTAssertEqual(json["load_1m"] as? Double, 2.46)
         XCTAssertTrue(json["free_vram_gb"] is NSNull)
         XCTAssertEqual(json["slot_count"] as? Int, 0)
     }

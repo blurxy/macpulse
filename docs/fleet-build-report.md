@@ -24,7 +24,7 @@ Implemented the Fleet summary contract at OmarchyPulse revision `855ff68`. MacPu
 
 ## Metric choices and scope
 
-MacPulse uses macmon's aggregate active ratio for whole-machine `cpu_busy_pct` and scales it to 0–100. Sensor versions without that reading produce null. Free RAM uses sampled total minus used RAM in GiB. Disk percentage uses the existing home-volume check, and slot counts use the shared store's active holds. The app has no one-minute load sample, and Apple silicon uses unified memory, so `load_1m` and `free_vram_gb` are null. This reads the existing stream without changing its cadence. [macmon CPU metric definitions](https://github.com/vladkens/macmon/blob/main/readme.md#active-and-scaled-ratios)
+MacPulse uses macmon's aggregate active ratio for whole-machine `cpu_busy_pct` and scales it to 0–100. Sensor versions without that reading produce null. Free RAM uses sampled total minus used RAM in GiB. Disk percentage uses the existing home-volume check, and slot counts use the shared store's active holds. `load_1m` comes from `getloadavg` at response time. Apple silicon uses unified memory, so `free_vram_gb` is null. This reads the existing stream without changing its cadence. [macmon CPU metric definitions](https://github.com/vladkens/macmon/blob/main/readme.md#active-and-scaled-ratios)
 
 Live pairing, real interface binding, and runtime CPU measurements were outside this verification pass. The listener is inactive without an explicit bind configuration.
 

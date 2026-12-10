@@ -76,11 +76,14 @@ struct FleetSummary: Encodable {
     private let cpuTemp: Double?
     private let gpuTemp: Double?
     private let cpuBusy: Double?
+    private let load1m: Double?
     private let freeRAM: Double?
     private let diskPercent: Double?
     private let categories: Categories
 
-    init(reading: MacmonReading?, disk: DiskSpace?, slotKinds: [SlotKind]) {
+    init(reading: MacmonReading?, disk: DiskSpace?, slotKinds: [SlotKind],
+         loadAverage: Double? = FleetSummary.currentLoadAverage()) {
+        load1m = loadAverage.flatMap { $0.isFinite && $0 >= 0 ? ($0 * 100).rounded() / 100 : nil }
         func temperature(_ value: Double?) -> Double? {
             value.flatMap { (-40...150).contains($0) ? $0 : nil }
         }
@@ -108,6 +111,11 @@ struct FleetSummary: Encodable {
         categories = counts
     }
 
+    static func currentLoadAverage() -> Double? {
+        var loads = [Double](repeating: 0, count: 1)
+        return getloadavg(&loads, 1) == 1 ? loads[0] : nil
+    }
+
     private enum CodingKeys: String, CodingKey {
         case cpu_temp_c, gpu_temp_c, load_1m, cpu_busy_pct, free_ram_gb, free_vram_gb, disk_pct, slot_count, slot_categories
     }
@@ -116,7 +124,7 @@ struct FleetSummary: Encodable {
         var object = encoder.container(keyedBy: CodingKeys.self)
         try object.encode(cpuTemp, forKey: .cpu_temp_c)
         try object.encode(gpuTemp, forKey: .gpu_temp_c)
-        try object.encodeNil(forKey: .load_1m)
+        try object.encode(load1m, forKey: .load_1m)
         try object.encode(cpuBusy, forKey: .cpu_busy_pct)
         try object.encode(freeRAM, forKey: .free_ram_gb)
         try object.encodeNil(forKey: .free_vram_gb)
