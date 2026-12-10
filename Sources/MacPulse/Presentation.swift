@@ -18,6 +18,8 @@ enum SettingsTab: String, CaseIterable {
 @MainActor
 final class Dashboard: ObservableObject {
     @Published var live = LiveReadings()
+    @Published var fleet: FleetSnapshot?
+    @Published var fleetDisk: DiskSpace?
     @Published var configuration: Configuration
     @Published var loginStatus: String?
     @Published var configurationError: String?
@@ -43,6 +45,7 @@ struct LiveReadings {
     var leaders: ProcessLeaders?
     var activeEvent: HeatEvent?
     var agentHolds: [SlotHold]?
+    var loadAverage1m: Double?
     var status: [String] = []
     var reading: MacmonReading? { sample?.reading }
     var time: Date { sample?.time ?? .now }

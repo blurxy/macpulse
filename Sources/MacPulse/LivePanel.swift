@@ -8,6 +8,7 @@ struct LivePanel: View {
     var openClean: () -> Void
     var quit: () -> Void
     var resized: (CGFloat) -> Void
+    @State var showingFleet = false
     @Environment(\.colorScheme) private var scheme
 
     private var live: LiveReadings { dashboard.live }
@@ -15,8 +16,17 @@ struct LivePanel: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PanelHeader(title: "Live") {
-                EmptyView()
+            PanelHeader(title: showingFleet ? "Fleet" : "Live") {
+                if showingFleet {
+                    PanelBack(title: "Live") { showingFleet = false }
+                } else {
+                    Button { showingFleet = true } label: {
+                        Label("Fleet", systemImage: "network")
+                            .font(PanelTheme.labelStrong)
+                            .foregroundStyle(Palette.accent)
+                    }
+                    .buttonStyle(.plain)
+                }
             } trailing: {
                 Button(action: openClean) {
                     Label("Clean", systemImage: "internaldrive")
@@ -27,30 +37,12 @@ struct LivePanel: View {
             }
             ScrollView {
                 VStack(spacing: 0) {
-                    hero
-                    section { split }
-                    section { rings }
-                    section { modelList }
-                    section {
-                        let time = Date()
-                        AgentsRow(rows: live.agentHolds?.map { ObservedHold(hold: $0, observedAt: time) },
-                                  empty: "No slots held")
-                    }
-                    section { today }
-                    if !live.status.isEmpty {
-                        section {
-                            ForEach(live.status, id: \.self) { status in
-                                if status.hasPrefix("Disk space low:") {
-                                    HStack {
-                                        Label(status, systemImage: "internaldrive")
-                                        Spacer()
-                                        Button("Free space", action: openClean).buttonStyle(.link)
-                                    }.foregroundStyle(.secondary)
-                                } else {
-                                    Text(status).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
+                    if showingFleet {
+                        FleetView(local: localFleetStatus, peers: dashboard.fleet?.statuses() ?? [],
+                                  temperatureUnit: config.temperatureUnit, hotAt: config.temperatureC)
+                            .padding(PanelTheme.inset)
+                    } else {
+                        liveSections
                     }
                 }
                 .background {
@@ -60,6 +52,7 @@ struct LivePanel: View {
                 }
             }
             .defaultScrollAnchor(.top)
+            .id(showingFleet)
 
             HStack {
                 Button { openHistory(nil) } label: { Label("Heat log", systemImage: "list.bullet") }
@@ -78,12 +71,48 @@ struct LivePanel: View {
         }
         .onPreferenceChange(PanelHeight.self) { sizes in
             guard let content = sizes[.content], let footer = sizes[.footer] else { return }
-            resized(content + footer + PanelTheme.barHeight)
+            resized(showingFleet ? PanelTheme.height : content + footer + PanelTheme.barHeight)
         }
         .font(PanelTheme.body).monospacedDigit()
         .frame(width: PanelTheme.width)
         .background(Palette.background)
         .tint(Palette.accent)
+    }
+
+    private var localFleetStatus: FleetPeerStatus {
+        let summary = live.reading.map {
+            FleetSummary(reading: $0, disk: dashboard.fleetDisk, slotKinds: live.agentHolds?.map(\.kind) ?? [],
+                         loadAverage: live.loadAverage1m)
+        }
+        return FleetPeerStatus(name: "This Mac", summary: summary)
+    }
+
+    @ViewBuilder private var liveSections: some View {
+        hero
+        section { split }
+        section { rings }
+        section { modelList }
+        section {
+            let time = Date()
+            AgentsRow(rows: live.agentHolds?.map { ObservedHold(hold: $0, observedAt: time) },
+                      empty: "No slots held")
+        }
+        section { today }
+        if !live.status.isEmpty {
+            section {
+                ForEach(live.status, id: \.self) { status in
+                    if status.hasPrefix("Disk space low:") {
+                        HStack {
+                            Label(status, systemImage: "internaldrive")
+                            Spacer()
+                            Button("Free space", action: openClean).buttonStyle(.link)
+                        }.foregroundStyle(.secondary)
+                    } else {
+                        Text(status).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
     }
 
     private var hero: some View {

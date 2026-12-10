@@ -61,7 +61,7 @@ enum CleanProof {
                              quit: {}, resized: { _ in })
         for scheme: ColorScheme in [.dark, .light] {
             let appearance = scheme == .dark ? "dark" : "light"
-            try captureView(live, scheme: scheme, named: "live", in: destination)
+            try PanelProof.capture(live, scheme: scheme, named: "live", in: destination)
             session.homePage()
             try capture(session, scheme: scheme, named: "results", in: destination)
             session.showReview(.aiModels)
@@ -175,33 +175,9 @@ enum CleanProof {
 
     private static func capture(_ session: CleanSession, scheme: ColorScheme, named name: String, in destination: URL,
                                 fixture: Bool = false, fixtureReviewHome: URL? = nil) throws {
-        try captureView(CleanView(session: session, goLive: {}, expand: {}, renderingFixture: fixture,
+        try PanelProof.capture(CleanView(session: session, goLive: {}, expand: {}, renderingFixture: fixture,
                                   fixtureReviewHome: fixtureReviewHome),
                         scheme: scheme, named: name, in: destination)
-    }
-
-    private static func captureView(_ content: some View, scheme: ColorScheme, named name: String,
-                                    in destination: URL) throws {
-        let view = content.environment(\.colorScheme, scheme).frame(width: PanelTheme.width, height: PanelTheme.height)
-        let bounds = NSRect(x: 0, y: 0, width: PanelTheme.width, height: PanelTheme.height)
-        let window = NSWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.ignoresMouseEvents = true
-        defer { window.close() }
-        window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
-        let host = NSHostingView(rootView: view)
-        window.contentView = host
-        host.frame = bounds
-        host.layoutSubtreeIfNeeded()
-        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 760, pixelsHigh: 1180,
-                                        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                        isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0,
-                                        bitsPerPixel: 0) else { throw CleanFailure.unavailable }
-        rep.size = bounds.size
-        host.cacheDisplay(in: bounds, to: rep)
-        guard let png = rep.representation(using: .png, properties: [:]) else { throw CleanFailure.unavailable }
-        let file = destination.appendingPathComponent("\(scheme == .dark ? "dark" : "light")-\(name).png")
-        try png.write(to: file, options: .atomic)
     }
 
     private static func compare(_ appearance: String, pages: [String] = ["live", "results", "review", "advanced"],

@@ -8,6 +8,16 @@ MainActor.assumeIsolated {
         return URL(fileURLWithPath: arguments[index + 1])
     }
 
+    if let destination = option("--render-fleet-fixtures") {
+        _ = NSApplication.shared
+        do { try PanelProof.renderFleet(in: destination) }
+        catch {
+            FileHandle.standardError.write(Data("Fleet screenshots could not be rendered.\n".utf8))
+            exit(1)
+        }
+        exit(0)
+    }
+
     if let destination = option("--render-clean-fixtures") {
         _ = NSApplication.shared
         do { try CleanProof.render(in: destination) }

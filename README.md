@@ -107,9 +107,9 @@ MacPulse grants and releases local holds as usual. For a reachable target, the a
 
 ## Fleet (off by default)
 
-MacPulse can serve the Pulse Fleet v1 summary to a paired OmarchyPulse client over Tailscale. Put `fleet.json` in `~/Library/Application Support/MacPulse/` or your `--data-directory`. Use a user-owned regular file with mode `0600`. An absent file or an omitted or null `bind` leaves Fleet off.
+Open **Fleet** from the menu bar pill’s **Live** panel to compare this Mac with paired Pulse machines over Tailscale. Put `fleet.json` in `~/Library/Application Support/MacPulse/` or your `--data-directory`. Use a user-owned regular file with mode `0600`. Add each peer’s `name`, Tailscale stable `node_id`, numeric tailnet `address` with port, and dedicated 64-character hex `outbound_token`. MacPulse checks eligible peers concurrently every 30 seconds. A peer without a working endpoint shows **Not reachable**.
 
-Set `bind` to the Mac's own numeric tailnet address and chosen port. Give each authorized peer its Tailscale stable node ID and a dedicated 64-character hex inbound token. Restart MacPulse to apply the file. The endpoint returns aggregate metrics and slot counts. [macOS bind and pairing details](docs/fleet-macos.md)
+`mac_status` and `check_offload` include the app’s latest `fleet` peers ranked by headroom and workload. Fleet only shares aggregate metrics and slot counts. To let other nodes read this Mac, set `bind` to its own numeric tailnet address and add a separate `inbound_token` to each authorized peer. Omit `bind` or set it to `null` for a reader-only setup. Restart MacPulse after editing the file. [macOS setup and pairing](docs/fleet-macos.md)
 
 ## Settings and history
 

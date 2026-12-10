@@ -12,6 +12,7 @@ enum FleetStatus: String {
 
 enum FleetRequest {
     static let cap = 4096
+    static let path = "/v1/fleet/summary"
     static let terminator = Data([13, 10, 13, 10])
     private static let namePunctuation = Array("!#$%&'*+-.^`_|~".utf8)
 
@@ -51,7 +52,7 @@ enum FleetRequest {
         }
 
         guard request[0] == "GET" else { return .reject(.methodNotAllowed) }
-        guard request[1] == "/v1/fleet/summary" else { return .reject(.notFound) }
+        guard request[1] == Substring(path) else { return .reject(.notFound) }
         guard !duplicateAuthorization, let authorization, authorization.hasPrefix("Bearer ") else {
             return .reject(.unauthorized)
         }
@@ -60,77 +61,10 @@ enum FleetRequest {
         return .summary(Array(token.lowercased().utf8))
     }
 
-    private static func isHTTPToken(_ token: Substring) -> Bool {
+    static func isHTTPToken(_ token: Substring) -> Bool {
         !token.isEmpty && token.utf8.allSatisfy {
             FleetConfiguration.isASCIILetterOrDigit($0) || namePunctuation.contains($0)
         }
-    }
-}
-
-struct FleetSummary: Encodable {
-    private struct Categories: Encodable {
-        var gpu_model = 0
-        var heavy_build = 0
-    }
-
-    private let cpuTemp: Double?
-    private let gpuTemp: Double?
-    private let cpuBusy: Double?
-    private let load1m: Double?
-    private let freeRAM: Double?
-    private let diskPercent: Double?
-    private let categories: Categories
-
-    init(reading: MacmonReading?, disk: DiskSpace?, slotKinds: [SlotKind],
-         loadAverage: Double? = FleetSummary.currentLoadAverage()) {
-        load1m = loadAverage.flatMap { $0.isFinite && $0 >= 0 ? ($0 * 100).rounded() / 100 : nil }
-        func temperature(_ value: Double?) -> Double? {
-            value.flatMap { (-40...150).contains($0) ? $0 : nil }
-        }
-        cpuTemp = temperature(reading?.temp.cpuTempAvg)
-        gpuTemp = temperature(reading?.temp.gpuTempAvg)
-        cpuBusy = reading?.cpuActiveRatio.flatMap { (0...1).contains($0) ? $0 * 100 : nil }
-        if let memory = reading?.memory, memory.ramTotal > 0, memory.ramUsage <= memory.ramTotal {
-            freeRAM = Double(memory.ramTotal - memory.ramUsage) / 1_073_741_824
-        } else {
-            freeRAM = nil
-        }
-        if let disk, disk.totalBytes > 0, (0...disk.totalBytes).contains(disk.freeBytes) {
-            diskPercent = 100 * Double(disk.totalBytes - disk.freeBytes) / Double(disk.totalBytes)
-        } else {
-            diskPercent = nil
-        }
-
-        var counts = Categories()
-        for kind in slotKinds {
-            switch kind {
-            case .gpuModel: counts.gpu_model += 1
-            case .heavyBuild: counts.heavy_build += 1
-            }
-        }
-        categories = counts
-    }
-
-    static func currentLoadAverage() -> Double? {
-        var loads = [Double](repeating: 0, count: 1)
-        return getloadavg(&loads, 1) == 1 ? loads[0] : nil
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case cpu_temp_c, gpu_temp_c, load_1m, cpu_busy_pct, free_ram_gb, free_vram_gb, disk_pct, slot_count, slot_categories
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var object = encoder.container(keyedBy: CodingKeys.self)
-        try object.encode(cpuTemp, forKey: .cpu_temp_c)
-        try object.encode(gpuTemp, forKey: .gpu_temp_c)
-        try object.encode(load1m, forKey: .load_1m)
-        try object.encode(cpuBusy, forKey: .cpu_busy_pct)
-        try object.encode(freeRAM, forKey: .free_ram_gb)
-        try object.encodeNil(forKey: .free_vram_gb)
-        try object.encode(diskPercent, forKey: .disk_pct)
-        try object.encode(categories.gpu_model + categories.heavy_build, forKey: .slot_count)
-        try object.encode(categories, forKey: .slot_categories)
     }
 }
 

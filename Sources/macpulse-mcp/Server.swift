@@ -47,8 +47,8 @@ actor AgentTools {
     }
 
     static let definitions: [Tool] = [
-        tool("mac_status", "Read hardware sensors, free disk space, freshness, detected models, heat event state, slot holders, and any configured offload target."),
-        tool("check_offload", "Check the configured SSH offload target and why the Mac currently counts as loaded."),
+        tool("mac_status", "Read hardware sensors, free disk space, freshness, detected models, heat event state, slot holders, Fleet peers, and any configured offload target."),
+        tool("check_offload", "Read ranked Fleet peer summaries and check any configured SSH offload target and why the Mac currently counts as loaded."),
         tool("why_hot", "Explain the heat event nearest a local time, or the latest recorded event.", properties: [
             "time": ["type": "string", "description": "Local YYYY-MM-DD HH:mm[:ss], HH:mm[:ss] today, or ISO 8601 with an offset."]
         ]),
@@ -268,6 +268,7 @@ actor AgentTools {
             "thermal_state": .string(String(describing: sample?.thermal ?? LocalReadings.thermal)),
             "heat_event_ongoing": state.map { .bool($0.heatEventOngoing) } ?? .null,
             "models": try state.map { try Value($0.models) } ?? .null,
+            "fleet": try Value(state?.fleet?.ranked(at: now) ?? []),
             "holders": .array(holds.map { holder($0) })
         ]
         let config = try? loadConfiguration()
@@ -289,11 +290,15 @@ actor AgentTools {
 
     private func checkOffload() async throws -> Value {
         let config = try loadConfiguration()
-        guard let target = config.offload else { return ["status": "not_configured"] }
+        guard let target = config.offload else {
+            let state = try? LocalReadings.publishedState(in: directory)
+            return ["status": "not_configured", "fleet": try Value(state?.fleet?.ranked() ?? [])]
+        }
         async let check = offloadProbe.check(target)
         let local = try? LocalReadings.read(in: directory)
         let reasons = LocalReadings.loadedReasons(local, config: config, slotBusy: (try? slots.status().isEmpty) == false)
-        return ["offload": offloadSummary(target, check: await check, reasons: reasons)]
+        return ["offload": offloadSummary(target, check: await check, reasons: reasons),
+                "fleet": try Value(local?.state?.fleet?.ranked() ?? [])]
     }
 
     private func loadConfiguration() throws -> Configuration {
@@ -361,9 +366,18 @@ private struct LocalReadings: Sendable {
 
     static var thermal: Thermal { Thermal(ProcessInfo.processInfo.thermalState) }
 
+    static func publishedState(in directory: URL) throws -> AgentState? {
+        guard try AgentState.monitorIsRunning(in: directory) else { return nil }
+        return decodeState(in: directory)
+    }
+
+    private static func decodeState(in directory: URL) -> AgentState? {
+        try? JSONDecoder().decode(AgentState.self, from: Data(contentsOf: AgentState.url(in: directory)))
+    }
+
     static func read(in directory: URL, deadline: DispatchTime? = nil) throws -> Self {
         if try AgentState.monitorIsRunning(in: directory) {
-            let state = try? JSONDecoder().decode(AgentState.self, from: Data(contentsOf: AgentState.url(in: directory)))
+            let state = decodeState(in: directory)
             return Self(running: true, state: state, sample: state?.sample,
                         message: state == nil ? "Waiting for the monitor to publish its first sample." : nil)
         }

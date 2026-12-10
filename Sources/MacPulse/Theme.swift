@@ -29,6 +29,13 @@ enum Palette {
     static func danger(dark: Bool) -> Color {
         dark ? Color(red: 1, green: 0.54, blue: 0.52) : Color(red: 0.68, green: 0.17, blue: 0.15)
     }
+
+    static func temperature(_ celsius: Double?, hotAt: Double, dark: Bool) -> Color {
+        guard let celsius else { return .secondary }
+        if celsius >= hotAt { return danger(dark: dark) }
+        if celsius >= 70 { return warning(dark: dark) }
+        return accent
+    }
 }
 
 enum PanelTheme {

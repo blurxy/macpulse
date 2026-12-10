@@ -1,10 +1,17 @@
 import Darwin
 import Foundation
 
-struct FleetEndpoint {
+struct FleetEndpoint: Sendable {
     let address: sockaddr_storage
     let length: socklen_t
     var family: Int32 { Int32(address.ss_family) }
+
+    var host: String? {
+        var storage = address
+        return withUnsafePointer(to: &storage) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Self.numericHost($0) }
+        }
+    }
 
     init?(_ value: String) {
         guard let separator = value.lastIndex(of: ":") else { return nil }
@@ -49,10 +56,6 @@ struct FleetEndpoint {
         guard getifaddrs(&first) == 0, let first else { return false }
         defer { freeifaddrs(first) }
 
-        var storage = address
-        let host = withUnsafePointer(to: &storage) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Self.numericHost($0) }
-        }
         guard let host else { return false }
         var item: UnsafeMutablePointer<ifaddrs>? = first
         while let interface = item?.pointee {
@@ -87,10 +90,22 @@ struct FleetEndpoint {
     }
 }
 
-struct FleetConfiguration {
+public struct FleetConfiguration {
     struct Credential {
         let nodeID: String
         let token: [UInt8]
+    }
+
+    struct OutboundPeer: Sendable {
+        struct Target: Sendable {
+            let address: String
+            let endpoint: FleetEndpoint
+            let nodeID: String
+            let token: String
+        }
+
+        let name: String
+        let target: Target?
     }
 
     private struct FileContents: Decodable {
@@ -137,13 +152,6 @@ struct FleetConfiguration {
         init?(intValue: Int) { return nil }
     }
 
-    private static func strictContainer<Key>(_ decoder: Decoder, keyedBy: Key.Type) throws -> KeyedDecodingContainer<Key>
-    where Key: CodingKey & RawRepresentable, Key.RawValue == String {
-        let keys = try decoder.container(keyedBy: AnyKey.self).allKeys
-        guard keys.allSatisfy({ Key(rawValue: $0.stringValue) != nil }) else { throw Invalid.json }
-        return try decoder.container(keyedBy: keyedBy)
-    }
-
     enum Invalid: String, LocalizedError {
         case file = "Fleet requires a readable, user-owned regular fleet.json with mode 0600 and at most 16 KiB."
         case json = "Fleet configuration is invalid JSON or has invalid fields."
@@ -157,8 +165,9 @@ struct FleetConfiguration {
     private static let cap = 16_384
     let bind: FleetEndpoint?
     let credentials: [Credential]
+    let peers: [OutboundPeer]
 
-    static func load(in directory: URL) throws -> FleetConfiguration? {
+    public static func load(in directory: URL) throws -> FleetConfiguration? {
         let path = directory.appendingPathComponent("fleet.json").path
         let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
         if fd < 0, errno == ENOENT { return nil }
@@ -186,12 +195,14 @@ struct FleetConfiguration {
         var nodes = Set<String>()
         var tokens = Set<String>()
         var credentials: [Credential] = []
+        var outboundPeers: [OutboundPeer] = []
         for peer in peers {
+            let endpoint = peer.address.flatMap(FleetEndpoint.init)
             guard (1...32).contains(peer.name.unicodeScalars.count),
                   peer.name.rangeOfCharacter(from: .controlCharacters) == nil,
                   names.insert(peer.name).inserted,
                   (peer.address == nil) == (peer.outboundToken == nil),
-                  peer.address == nil || peer.address.flatMap(FleetEndpoint.init) != nil else { throw Invalid.peer }
+                  peer.address == nil || endpoint != nil else { throw Invalid.peer }
             if let node = peer.nodeID {
                 guard (1...80).contains(node.utf8.count),
                       node.utf8.allSatisfy({ isASCIILetterOrDigit($0) || $0 == 45 }),
@@ -205,8 +216,15 @@ struct FleetConfiguration {
             if let node = peer.nodeID, let token = peer.inboundToken {
                 credentials.append(Credential(nodeID: node, token: Array(token.lowercased().utf8)))
             }
+            let target: OutboundPeer.Target?
+            if let nodeID = peer.nodeID, let address = peer.address, let endpoint, let token = peer.outboundToken {
+                target = .init(address: address, endpoint: endpoint, nodeID: nodeID, token: token)
+            } else {
+                target = nil
+            }
+            outboundPeers.append(.init(name: peer.name, target: target))
         }
-        return FleetConfiguration(bind: bind, credentials: credentials)
+        return FleetConfiguration(bind: bind, credentials: credentials, peers: outboundPeers)
     }
 
     static func isASCIILetterOrDigit(_ byte: UInt8) -> Bool {
@@ -217,6 +235,13 @@ struct FleetConfiguration {
         token.utf8.count == 64 && token.utf8.allSatisfy {
             (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
         }
+    }
+
+    static func strictContainer<Key>(_ decoder: Decoder, keyedBy: Key.Type) throws -> KeyedDecodingContainer<Key>
+    where Key: CodingKey & RawRepresentable, Key.RawValue == String {
+        let keys = try decoder.container(keyedBy: AnyKey.self).allKeys
+        guard keys.allSatisfy({ Key(rawValue: $0.stringValue) != nil }) else { throw Invalid.json }
+        return try decoder.container(keyedBy: keyedBy)
     }
 }
 

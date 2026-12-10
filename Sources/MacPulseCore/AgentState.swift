@@ -34,14 +34,16 @@ public struct AgentState: Codable, Sendable {
     public let intervalSeconds: Double
     public let heatEventOngoing: Bool
     public let models: [AgentModel]
+    public let fleet: FleetSnapshot?
 
     public init(publishedAt: Date = .now, sample: SystemSample, intervalSeconds: Double, heatEventOngoing: Bool,
-                models: [AgentModel]) {
+                models: [AgentModel], fleet: FleetSnapshot? = nil) {
         self.publishedAt = publishedAt
         self.sample = sample
         self.intervalSeconds = intervalSeconds
         self.heatEventOngoing = heatEventOngoing
         self.models = models
+        self.fleet = fleet
     }
 
     public func isFresh(at now: Date) -> Bool {
@@ -71,7 +73,8 @@ public struct AgentStateWriter {
 
     public mutating func publish(_ state: AgentState, to url: URL, uptime: TimeInterval) throws {
         let changed = last.map {
-            $0.heatEventOngoing != state.heatEventOngoing || $0.sample.thermal != state.sample.thermal ||
+            $0.fleet != state.fleet || $0.heatEventOngoing != state.heatEventOngoing ||
+                $0.sample.thermal != state.sample.thermal ||
                 ($0.sample.reading == nil) != (state.sample.reading == nil)
         } ?? true
         guard changed || uptime - (lastUptime ?? uptime) >= 3.9 else { return }

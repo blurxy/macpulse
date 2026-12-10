@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import MacPulseCore
+import os
 import ServiceManagement
 import SwiftUI
 import UserNotifications
@@ -22,7 +23,9 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
     private let clean: CleanSession
     private let storage: HistoryStorage
     private let slots: SlotStore
-    private var fleet: FleetServer?
+    private var fleetServer: FleetServer?
+    private var fleetTimer: Timer?
+    private var fleetPoll: Task<Void, Never>?
     private let agentStateURL: URL
     private var agentStateWriter = AgentStateWriter()
     private var agentStateError: String?
@@ -152,7 +155,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         updateLoginStatus()
         render()
         installSignals()
-        fleet = FleetServer.start(in: directory, slots: slots)
+        startFleet()
         macmon.start()
         scanModels(files: true)
         discoveryTimer = timer(configuration.modelScanSeconds) { [weak self] in self?.scanModels(files: true) }
@@ -177,7 +180,9 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         weeklyTimer?.invalidate()
         storage.flush(minute.current, event: tracker.activeID.flatMap { id in events.first { $0.id == id } })
         if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
-        fleet?.stop()
+        fleetTimer?.invalidate()
+        fleetPoll?.cancel()
+        fleetServer?.stop()
         macmon.stop()
         if lockFD >= 0 { close(lockFD) }
         if let signalExit { exit(signalExit) }
@@ -448,7 +453,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
                 }
             }
         }
-        fleet?.update(reading: freshReading)
+        fleetServer?.update(reading: freshReading)
         publishAgentState(at: sample.time)
         render()
     }
@@ -468,12 +473,40 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
                                sample: SystemSample(time: reading == nil ? time : lastSample?.time ?? time,
                                                     reading: reading, thermal: thermal),
                                intervalSeconds: Double(interval) / 1000,
-                               heatEventOngoing: tracker.activeID != nil, models: models)
+                               heatEventOngoing: tracker.activeID != nil, models: models, fleet: dashboard.fleet)
         do {
             try agentStateWriter.publish(state, to: agentStateURL, uptime: ProcessInfo.processInfo.systemUptime)
             agentStateError = nil
         } catch {
             agentStateError = "Could not publish agent status."
+        }
+    }
+
+    private func startFleet() {
+        do {
+            guard let configuration = try FleetConfiguration.load(in: directory) else { return }
+            fleetServer = FleetServer.start(configuration: configuration, slots: slots)
+            let reader = FleetReader(configuration: configuration)
+            dashboard.fleet = reader.unavailable
+            publishAgentState(at: .now)
+            guard reader.hasPollablePeers else { return }
+            pollFleet(reader)
+            fleetTimer = timer(FleetReader.pollInterval) { [weak self] in self?.pollFleet(reader) }
+            fleetTimer?.tolerance = 0
+        } catch {
+            Logger(subsystem: Self.agentLabel, category: "fleet")
+                .error("Fleet configuration unavailable. \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func pollFleet(_ reader: FleetReader) {
+        guard fleetPoll == nil else { return }
+        fleetPoll = Task { [weak self] in
+            let snapshot = await reader.poll()
+            guard let self, !Task.isCancelled else { return }
+            self.fleetPoll = nil
+            self.dashboard.fleet = snapshot
+            self.publishAgentState(at: .now)
         }
     }
 
@@ -626,6 +659,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
                                                               thermal: thermal),
                                           history: history, models: lastModels, leaders: latestLeaders,
                                           activeEvent: active, agentHolds: agentHolds,
+                                          loadAverage1m: FleetSummary.currentLoadAverage(),
                                           status: [diskStatus, macmonStatus, configStatus, logStatus, minuteStatus, agentStateError].compactMap { $0 })
         }
     }
@@ -722,7 +756,8 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
 
     private func checkDisk() {
         let disk = DiskSpace.read()
-        fleet?.update(disk: disk)
+        fleetServer?.update(disk: disk)
+        dashboard.fleetDisk = disk
         guard let disk else { return }
         let threshold = configuration.diskFreeAlertGB
         let free = disk.freeGB.formatted(.number.precision(.fractionLength(1)))
