@@ -2,9 +2,9 @@
 # Run MacPulse under launchd so it starts at login and comes back after a crash or kill.
 # A Quit from its menu exits cleanly and stays quit until the next login or `scripts/agent.sh start`.
 #
-#   scripts/agent.sh install    copy the bundle to ~/Applications, write the LaunchAgent and start it (run after scripts/bundle.sh)
+#   scripts/agent.sh install    copy the bundle to ~/Applications and the MCP server to ~/.local/bin, write the LaunchAgent and start it (run after scripts/bundle.sh)
 #   scripts/agent.sh start      start it again after a Quit
-#   scripts/agent.sh restart    copy a rebuilt bundle to ~/Applications and restart it (also after editing config.json)
+#   scripts/agent.sh restart    copy a rebuilt bundle and MCP server into place and restart the app (also after editing config.json)
 #   scripts/agent.sh uninstall  stop it and remove the LaunchAgent
 #
 # Never start the binary from a shell: a shell-launched copy dies with that shell's session.
@@ -18,10 +18,18 @@ built="$(pwd)/build/MacPulse.app"
 # Run from ~/Applications: macOS refuses notification permission to bundles in temporary or unusual locations.
 app="$HOME/Applications/MacPulse.app"
 binary="$app/Contents/MacOS/MacPulse"
+# MCP clients launch this path; scripts/bundle.sh builds it alongside the app.
+built_mcp="$(pwd)/.build/release/macpulse-mcp"
+mcp="$HOME/.local/bin/macpulse-mcp"
 lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
-copy_app() {
+# Check both build products before stopping anything, so a missing one never leaves the app down.
+require_built() {
     [ -x "$built/Contents/MacOS/MacPulse" ] || { echo "Build first: scripts/bundle.sh" >&2; exit 1; }
+    [ -x "$built_mcp" ] || { echo "Build first: scripts/bundle.sh (macpulse-mcp missing)" >&2; exit 1; }
+}
+
+copy_app() {
     mkdir -p "$HOME/Applications"
     rm -rf "$app.new"
     ditto "$built" "$app.new"
@@ -29,10 +37,19 @@ copy_app() {
     rm -rf "$app"
     mv "$app.new" "$app"
     "$lsregister" -f "$app"
+    copy_mcp
+}
+
+# Replace by rename so MCP servers already running keep their old file until their client restarts them.
+copy_mcp() {
+    mkdir -p "$(dirname "$mcp")"
+    install -m 755 "$built_mcp" "$mcp.new"
+    mv -f "$mcp.new" "$mcp"
 }
 
 case "${1:-}" in
 install)
+    require_built
     launchctl bootout "$domain/$label" 2>/dev/null || true
     copy_app
     mkdir -p "$(dirname "$plist")"
@@ -57,6 +74,7 @@ PLIST
 start) launchctl kickstart "$domain/$label" ;;
 restart)
     if [ -f "$plist" ]; then
+        require_built
         launchctl bootout "$domain/$label" 2>/dev/null || true
         copy_app
         launchctl bootstrap "$domain" "$plist"

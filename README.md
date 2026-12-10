@@ -27,7 +27,7 @@ For crash recovery, you can opt into the legacy LaunchAgent with `scripts/agent.
 
 ## Use with agents
 
-Build the local stdio MCP executable and install it to a stable path. Run these commands from the MacPulse checkout.
+`scripts/bundle.sh` builds the local stdio MCP executable with the app, and `scripts/agent.sh install` or `restart` installs it to `~/.local/bin/macpulse-mcp`. Restart your agent client afterwards so it launches the new server. To install only the MCP server, run these commands from the MacPulse checkout.
 
 ```sh
 swift build -c release --product macpulse-mcp
