@@ -22,6 +22,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
     private let clean: CleanSession
     private let storage: HistoryStorage
     private let slots: SlotStore
+    private var fleet: FleetServer?
     private let agentStateURL: URL
     private var agentStateWriter = AgentStateWriter()
     private var agentStateError: String?
@@ -151,6 +152,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         updateLoginStatus()
         render()
         installSignals()
+        fleet = FleetServer.start(in: directory, slots: slots)
         macmon.start()
         scanModels(files: true)
         discoveryTimer = timer(configuration.modelScanSeconds) { [weak self] in self?.scanModels(files: true) }
@@ -175,6 +177,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
         weeklyTimer?.invalidate()
         storage.flush(minute.current, event: tracker.activeID.flatMap { id in events.first { $0.id == id } })
         if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
+        fleet?.stop()
         macmon.stop()
         if lockFD >= 0 { close(lockFD) }
         if let signalExit { exit(signalExit) }
@@ -445,6 +448,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
                 }
             }
         }
+        fleet?.update(reading: freshReading)
         publishAgentState(at: sample.time)
         render()
     }
@@ -717,7 +721,9 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindo
     }
 
     private func checkDisk() {
-        guard let disk = DiskSpace.read() else { return }
+        let disk = DiskSpace.read()
+        fleet?.update(disk: disk)
+        guard let disk else { return }
         let threshold = configuration.diskFreeAlertGB
         let free = disk.freeGB.formatted(.number.precision(.fractionLength(1)))
         let previous = diskStatus

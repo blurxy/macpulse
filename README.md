@@ -105,6 +105,12 @@ Set `shell` to `posix` or `pwsh`. `sshOptions` is an optional list of individual
 
 MacPulse grants and releases local holds as usual. For a reachable target, the agent can copy portable inputs with SSH or SCP, run the job there, copy the outputs back, and report their locations. Release any local hold if you move the job. Keep Apple-toolchain builds and data that must stay on the Mac local. For a PowerShell target, transfer a `.ps1` script for execution. The hint includes display metadata and numeric metrics. Keep secrets out of the display name and guidance fields.
 
+## Fleet (off by default)
+
+MacPulse can serve the Pulse Fleet v1 summary to a paired OmarchyPulse client over Tailscale. Put `fleet.json` in `~/Library/Application Support/MacPulse/` or your `--data-directory`. Use a user-owned regular file with mode `0600`. An absent file or an omitted or null `bind` leaves Fleet off.
+
+Set `bind` to the Mac's own numeric tailnet address and chosen port. Give each authorized peer its Tailscale stable node ID and a dedicated 64-character hex inbound token. Restart MacPulse to apply the file. The endpoint returns aggregate metrics and slot counts. [macOS bind and pairing details](docs/fleet-macos.md)
+
 ## Settings and history
 
 **Clean** opens from the menu bar panel or the disk warning's **Free space** action. A scan maps storage and measures reviewed caches, simulator devices and model downloads. With Full Disk Access the map also covers the Data volume and Trash. **Large files** lists the largest measured files and folders over 500 MB with last opened dates when available. Rows start unticked, and protected locations stay view-only. **Move to Trash** keeps eligible items restorable. Native tool commands and **Empty Trash** have separate confirmations for permanent removal. **Advanced tools** in Clean adds a security review (XProtect status, startup items and signing), memory pressure with the heaviest processes, browser privacy, app update checks, two reversible Finder and Dock settings, and diagnostics.

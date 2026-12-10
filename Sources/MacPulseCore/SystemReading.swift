@@ -29,6 +29,7 @@ public struct MacmonReading: Codable, Sendable {
     public let sysPower: Double?
     public let allPower: Double?
     public let cpuUsagePct: Double?
+    public private(set) var cpuActiveRatio: Double?
     public let gpuUsage: [Double]
     public let memory: Memory
 
